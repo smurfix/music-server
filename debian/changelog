@@ -1,0 +1,5 @@
+music-assistant (2.10.0.dev2026080903-1) unstable; urgency=medium
+
+  * Initial Debianization.
+
+ -- Matthias Urlichs <matthias@urlichs.de>  Sun, 09 Aug 2026 15:15:17 +0200
