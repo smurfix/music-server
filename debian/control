@@ -2,11 +2,21 @@ Source: music-assistant
 Maintainer: "Matthias Urlichs" <matthias@urlichs.de>
 Section: python
 Priority: optional
-Build-Depends: dh-python, python3-setuptools, python3-all, debhelper (>= 13),
-  debhelper-compat (= 13), 
-  python3-setuptools (>= 61),
-Standards-Version: 3.9.6
-Homepage: 
+Build-Depends: dh-python, python3-all, python3-setuptools (>= 61), debhelper-compat (= 13),
+  python3-pytest, python3-pytest-asyncio, python3-pytest-aiohttp, python3-pytest-cov,
+  python3-pytest-timeout, python3-pytest-xdist, python3-syrupy, python3-psutil,
+  python3-yappi, python3-tomli,
+  python3-aiodns, python3-aiohttp, python3-aiohttp-asyncmdnsresolver, python3-aiohttp-fast-zlib,
+  python3-aiohttp-socks, python3-aiofiles, python3-aiosqlite, python3-async-upnp-client,
+  python3-awesomeversion, python3-brotli, python3-certifi, python3-chardet, python3-colorlog,
+  python3-cryptography, python3-getmac, python3-hass-client, python3-ifaddr, python3-mashumaro,
+  python3-modern-colorthief, python3-music-assistant-frontend, python3-music-assistant-models,
+  python3-mutagen, python3-orjson, python3-pil, python3-podcastparser, python3-propcache,
+  python3-slugify, python3-xmltodict, python3-markdownify, python3-shortuuid, python3-zeroconf,
+  python3-librosa, python3-numpy, python3-torch-rocm-upstream, python3-torchaudio,
+  python3-gql, python3-jwt,
+Standards-Version: 4.7.0
+Homepage: https://github.com/music-assistant/server
 
 Package: python3-music-assistant
 Architecture: all
@@ -56,14 +66,14 @@ Depends: ${misc:Depends}, ${python3:Depends},
   python3-mutagen (<< 2),
   python3-orjson (>= 3.11.6),
   python3-orjson (<< 4),
-  python3-pillow (>= 12.3),
-  python3-pillow (<< 13),
+  python3-pil (>= 12.3),
+  python3-pil (<< 13),
   python3-podcastparser (>= 0.6.11),
   python3-podcastparser (<< 0.7),
   python3-propcache (>= 0.2.1),
   python3-propcache (<< 1),
-  python3-python-slugify (>= 8.0.4),
-  python3-python-slugify (<< 9),
+  python3-slugify (>= 8.0.4),
+  python3-slugify (<< 9),
   python3-xmltodict (>= 0.13),
   python3-xmltodict (<< 2),
   python3-markdownify (>= 1.2.2),
@@ -76,20 +86,16 @@ Depends: ${misc:Depends}, ${python3:Depends},
   python3-librosa (<< 0.12),
   python3-numpy (>= 2.3),
   python3-numpy (<< 3),
-  python3-torch (>= 2.11),
-  python3-torch (<< 3),
+  python3-torch-rocm-upstream (>= 2.11) | python3-torch (>= 2.11),
   python3-torchaudio (>= 2.11),
   python3-torchaudio (<< 3),
   python3-gql (>= 4.0),
   python3-gql (<< 5),
-  python3-pyjwt (>= 2.10.1),
-  python3-pyjwt (<< 3),
-Description: Music Assistant
-  Music Assistant
-  ==================================
-  .
-  **Music Assistant Server**
-  .
-  [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/music-assistant/server?utm_source=badge)
-  .
-
+  python3-jwt (>= 2.10.1),
+  python3-jwt (<< 3),
+Suggests: python3-aiolibdatachannel
+Description: Music Assistant server
+ Music Assistant is an async Python music library manager that connects to
+ streaming services and speakers and integrates with Home Assistant. This
+ package contains the server, its controllers, and the bundled music, player,
+ metadata and plugin providers.
