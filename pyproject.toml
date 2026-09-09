@@ -68,7 +68,7 @@ test = [
   "pytest-xdist==3.8.0",
   "syrupy==5.5.3",
   "tomli==2.4.1",
-  "ruff==0.15.22",
+  "ruff==0.16.5",
   "yappi==1.7.6",
 ]
 
@@ -222,6 +222,11 @@ ignore = [
   "E501", # Handled by ruff formatter
   "ASYNC240", # Not relevant, we use asyncio not trio/anyio
   "UP047", # Not yet ready to migrate to type parameters
+  "CPY001", # copyright statements
+  "RUF036", # `None` not at the end of the type union
+  "LOG004", # `.exception()` call outside exception handlers (it's an excepthook …)
+  "PLR0917", # Too many positional arguments
+  "ISC004", # Unparenthesized implicit string concatenation (so what)
   "PLW0108", # Just annoying, not really useful
   "FURB110", # Just annoying, not really useful  # TEMPORARY DISABLED rules  # The below rules must be enabled later one-by-one !
   "BLE001",
