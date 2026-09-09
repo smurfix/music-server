@@ -1,15 +1,18 @@
 # Shairport-Sync Binaries
 
-This directory contains the bundled shairport-sync binary for macOS development.
+This directory holds build configuration and instructions for shairport-sync;
+it no longer ships a bundled binary.
 
 Linux deployments do not use bundled binaries: the docker image builds shairport-sync
 from source in `Dockerfile.base` (see the `shairport-builder` stage), and the provider
 finds it via its system PATH lookup. Other Linux installs should install shairport-sync
-via their system package manager.
+via their system package manager (on Debian, the `shairport-sync` package, which the
+`python3-music-assistant` package Recommends).
 
 ## Bundled Binaries
 
-- `shairport-sync-macos-arm64` - macOS Apple Silicon (local development)
+None are bundled. Build instructions for producing a binary yourself (if you wish
+to bundle one) are below; otherwise install via your system package manager.
 
 ## Installation Options
 
@@ -122,14 +125,8 @@ shairport-sync from source with the same configuration as `build_binaries.sh`, s
 binary is always linked against the image's own libraries.
 
 ### macOS Binary
-- **shairport-sync-macos-arm64** (~262 KB)
 
-⚠️ **Important**: The macOS binary requires Homebrew libraries to be installed:
-```bash
-brew install openssl libdaemon libconfig popt libao pulseaudio libsoxr
-```
-
-For macOS development, it's easier to just install shairport-sync via Homebrew:
+No macOS binary is bundled. For macOS development, install shairport-sync via Homebrew:
 ```bash
 brew install shairport-sync
 ```
@@ -149,6 +146,7 @@ sudo dnf install shairport-sync
 ## Notes
 
 - The helper code in `helpers.py` will automatically:
-  1. Check for a bundled binary in this directory first (macOS only)
-  2. Fall back to system-installed shairport-sync in PATH (docker image, package managers)
+  1. Check for a bundled binary in this directory first (if present)
+  2. Fall back to system-installed shairport-sync in PATH (docker image, package managers,
+     or the Debian `shairport-sync` package)
 - Static linking is not feasible due to shairport-sync's numerous dependencies (glib, openssl, etc.)
