@@ -736,7 +736,13 @@ def parse_tags(
         if not input_file.startswith("http") and os.path.isfile(input_file):
             extra_tags = parse_tags_mutagen(input_file)
             if extra_tags:
+                # Recent ffmpeg truncates MP3 (and similar) container duration to
+                # whole seconds, dropping encoder delay padding. Prefer mutagen's
+                # frame-accurate length whenever mutagen could compute one.
+                mutagen_length = extra_tags.pop("length", None)
                 tags.tags.update(extra_tags)
+                if mutagen_length:
+                    tags.duration = mutagen_length
             # APEv2 cover art is not exposed as video streams by FFmpeg
             # For APEv2-only formats (wv, ape, mpc, tak, ofr), assume they might have cover art
             # We avoid calling mutagen here to prevent double file reads (blocking I/O)
@@ -1361,6 +1367,12 @@ def parse_tags_mutagen(input_file: str) -> dict[str, Any]:
     Supports Vorbis comments (FLAC, OGG), ID3 tags (MP3), MP4 tags (AAC/M4A/ALAC),
     and APEv2 tags (WavPack, Musepack, Monkey's Audio).
 
+    The returned dict carries the parsed tags under their usual keys plus an
+    optional ``"length"`` entry holding mutagen's frame-accurate duration in
+    seconds, which the caller may prefer over ffprobe's container duration
+    (recent ffmpeg truncates MP3 duration to whole seconds, dropping encoder
+    delay padding).
+
     :param input_file: Path to the audio file.
     """
     import mutagen  # noqa: PLC0415
@@ -1387,6 +1399,13 @@ def parse_tags_mutagen(input_file: str) -> dict[str, Any]:
         # Check if ID3 tags (MP3, AIFF, WAV, etc.)
         elif isinstance(audio.tags, ID3Tags):
             result = _parse_id3_tags(audio.tags)
+
+        # Frame-accurate length from mutagen's format info, when available.
+        # Set after the tag parsers (which rebind `result`) so it survives.
+        if getattr(audio, "info", None) is not None:
+            length = getattr(audio.info, "length", None)
+            if length:
+                result["length"] = float(length)
 
         return result
     except Exception as err:
