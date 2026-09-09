@@ -5,3 +5,6 @@
 /*.substvars
 /debhelper-build-stamp
 /python3-music-assistant
+
+# Debian build output
+/.pybuild
