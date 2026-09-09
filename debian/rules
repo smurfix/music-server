@@ -20,14 +20,16 @@ export PYBUILD_INTERPRETERS=python3.14
 #     (pkce, google_drive_api, hue_entertainment, tidal, spotify, ...)
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
-	# Import the in-place package (pure Python) with all core deps installed.
+	# Exercise the core server (controllers/helpers/models) with all core deps
+	# installed. Run in parallel (pytest-xdist -n auto) for speed; honor the
+	# pyproject addopts except force-disable caching.
 	python3.14 -m pytest tests \
 		--ignore=tests/providers \
 		--ignore=tests/integration \
 		--ignore=tests/test_remote_access.py \
 		--ignore=tests/helpers/test_shared_playback.py \
 		--ignore=tests/controllers/config/test_setup_flows.py \
-		-o addopts="" -p no:cacheprovider -q
+		-n auto -p no:cacheprovider -q
 else
 	@echo "Skipping tests (nocheck)"
 endif

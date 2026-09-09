@@ -1,3 +1,9 @@
+music-assistant (2.10.0.dev2026080903-10) unstable; urgency=medium
+
+  * Parallelize build tests with pytest-xdist -n auto
+
+ -- Matthias Urlichs <matthias@urlichs.de>  Wed, 09 Sep 2026 20:50:01 +0200
+
 music-assistant (2.10.0.dev2026080903-9) unstable; urgency=medium
 
   * Merge upstream fix (drop shairport-sync blob); prune obsolete
