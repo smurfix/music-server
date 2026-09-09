@@ -1,3 +1,9 @@
+music-assistant (2.10.0.dev2026080903-4) unstable; urgency=medium
+
+  * Merge upstream fix
+
+ -- Matthias Urlichs <matthias@urlichs.de>  Wed, 09 Sep 2026 18:29:58 +0200
+
 music-assistant (2.10.0.dev2026080903-3) unstable; urgency=medium
 
   * Merge upstream fix
