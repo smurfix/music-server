@@ -45,8 +45,10 @@ override_dh_usrlocal:
 # Drop vendor-supplied prebuilt helper binaries that target foreign
 # architectures/OSes (aarch64, macOS Mach-O) and so cannot ship in an
 # Arch: all Python package. The providers fall back to a system-installed
-# librespot / shairport-sync located via shutil.which.
-execute_after_dh_auto_install:
+# librespot / shairport-sync located via shutil.which. Done late (just
+# before dh_missing/dh_installdeb) so no later pybuild copy reintroduces them.
+override_dh_missing:
+	dh_missing
 	rm -f debian/python3-music-assistant/usr/lib/python3/dist-packages/music_assistant/providers/spotify/bin/librespot-linux-aarch64
 	rm -f debian/python3-music-assistant/usr/lib/python3/dist-packages/music_assistant/providers/spotify/bin/librespot-linux-x86_64
 	rm -f debian/python3-music-assistant/usr/lib/python3/dist-packages/music_assistant/providers/spotify/bin/librespot-macos-arm64
