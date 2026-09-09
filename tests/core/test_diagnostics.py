@@ -134,6 +134,14 @@ def test_sanitize_data_recurses() -> None:
 def _emit_exception(handler: DiagnosticsLogHandler, message: str = "it broke") -> None:
     """Raise a ValueError and emit it as an exception log record to the given handler."""
     logger = logging.getLogger("test.diagnostics")
+    # pytest's logging plugin attaches its own capture handler directly to loggers
+    # that stop propagating (such as this one), and formatting that handler's
+    # exc_info reads source files via linecache. This test measures that *our*
+    # handler never touches linecache, so isolate the emit to only our handler by
+    # temporarily detaching any other handlers on this logger.
+    saved_handlers = logger.handlers[:]
+    saved_propagate = logger.propagate
+    logger.handlers.clear()
     logger.propagate = False
     logger.addHandler(handler)
     try:
@@ -142,6 +150,8 @@ def _emit_exception(handler: DiagnosticsLogHandler, message: str = "it broke") -
         logger.exception(message)
     finally:
         logger.removeHandler(handler)
+        logger.handlers.extend(saved_handlers)
+        logger.propagate = saved_propagate
 
 
 def test_exception_aggregation() -> None:
