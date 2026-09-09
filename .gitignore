@@ -8,6 +8,7 @@ music_assistant/testrun.sh
 build/
 dist/
 venv/
+/.pybuild/
 
 # Provider binaries downloaded for local development must not be committed.
 music_assistant/providers/airplay/bin/*
