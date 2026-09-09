@@ -1,0 +1,10 @@
+# Vendor-supplied prebuilt helper binaries shipped by upstream under each
+# provider's bin/ tree. They target foreign architectures (aarch64) or foreign
+# OSes (macOS Mach-O) and cannot live in an Arch: all Python package; lintian
+# rejects ELF objects there. The providers fall back to a system-installed
+# librespot / shairport-sync (located via shutil.which) when the bundled blob
+# for the running platform/architecture is absent.
+usr/lib/python3/dist-packages/music_assistant/providers/spotify/bin/librespot-linux-aarch64
+usr/lib/python3/dist-packages/music_assistant/providers/spotify/bin/librespot-linux-x86_64
+usr/lib/python3/dist-packages/music_assistant/providers/spotify/bin/librespot-macos-arm64
+usr/lib/python3/dist-packages/music_assistant/providers/airplay_receiver/bin/shairport-sync-macos-arm64
