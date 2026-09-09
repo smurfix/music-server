@@ -186,6 +186,9 @@ line-ending = "lf"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 timeout = 120
+# Parallelize with `pytest -n auto` (pytest-xdist). Default to serial (-n 0) and
+# skip coverage (--no-cov) for fast feedback, mirroring the moat test pattern.
+addopts = "-n 0 --no-cov"
 filterwarnings = [
   # Suppress Python 3.14 AsyncMock internal warnings about unawaited coroutines
   "ignore:coroutine.*was never awaited:RuntimeWarning",
