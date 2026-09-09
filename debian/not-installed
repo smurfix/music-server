@@ -1,5 +1,0 @@
-# Vendor-supplied prebuilt helper binaries shipped by upstream under a
-# provider's bin/ tree that target foreign OSes/architectures and so cannot
-# live in an Arch: all Python package. Listed here so dh_missing does not warn
-# about their absence from the staged install tree.
-usr/lib/python3/dist-packages/music_assistant/providers/airplay_receiver/bin/shairport-sync-macos-arm64
