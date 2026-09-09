@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import shutil
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -17,17 +18,34 @@ if TYPE_CHECKING:
 
 
 async def get_librespot_binary() -> str:
-    """Find the correct librespot binary belonging to the platform."""
+    """Find the correct librespot binary belonging to the platform.
+
+    Prefers a system-installed binary on PATH (e.g. the Debian ``go-librespot``
+    package shipping ``/usr/bin/go-librespot``), then falls back to a bundled
+    binary under this provider's ``bin/`` tree (``librespot-<system>-<arch>``).
+    """
 
     async def check_librespot(librespot_path: str) -> str | None:
         try:
-            returncode, output = await check_output(librespot_path, "--version")
-            if returncode == 0 and b"librespot" in output:
+            # go-librespot prints its banner on startup and exits non-zero on
+            # unknown flags, but ``--help`` returns 0 for both the bundled blob
+            # and the system package, so validate by exit code rather than output.
+            returncode, _ = await check_output(librespot_path, "--help")
+            if returncode == 0:
                 return librespot_path
             return None
         except OSError:
             return None
 
+    # First, check for a system-installed binary on PATH. The Debian package is
+    # named ``go-librespot`` (matching the upstream project); ``librespot`` covers
+    # any other packaging a user may have installed.
+    for candidate in ("go-librespot", "librespot"):
+        if system_binary := shutil.which(candidate):
+            if librespot_binary := await check_librespot(system_binary):
+                return librespot_binary
+
+    # Fall back to a bundled binary, if present for this platform/architecture.
     base_path = os.path.join(os.path.dirname(__file__), "bin")
     system = platform.system().lower().replace("darwin", "macos")
     architecture = platform.machine().lower()
@@ -37,7 +55,11 @@ async def get_librespot_binary() -> str:
     ):
         return librespot_binary
 
-    msg = f"Unable to locate Librespot for {system}/{architecture}"
+    msg = (
+        f"Unable to locate Librespot for {system}/{architecture}. "
+        "Install the go-librespot package (or a librespot binary) on your system, "
+        "or provide a bundled binary."
+    )
     raise RuntimeError(msg)
 
 
