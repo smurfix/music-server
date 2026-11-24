@@ -18,9 +18,10 @@ Build-Depends: dh-python, python3-all, python3-setuptools (>= 61), debhelper-com
 Standards-Version: 4.7.0
 Homepage: https://github.com/music-assistant/server
 
-Package: python3-music-assistant
+Package: music-assistant
 Architecture: all
 Depends: ${misc:Depends}, ${python3:Depends},
+  ffmpeg,
 Suggests: python3-aiolibdatachannel
 Recommends: go-librespot, shairport-sync
 Description: Music Assistant server
