@@ -21,6 +21,9 @@ from music_assistant.controllers.tasks.constants import TASK_UPDATE_TIMER_ID
 from music_assistant.mass import MusicAssistant
 
 if TYPE_CHECKING:
+    from zeroconf import AddressResolver
+
+if TYPE_CHECKING:
     from music_assistant.providers.sendspin.provider import SendspinProvider
 
 # the address a fixture's web and stream servers bind to, so a test run never listens
@@ -100,6 +103,17 @@ async def full_mass_context(
         patch(
             "music_assistant.controllers.discovery.controller.AsyncServiceBrowser",
             return_value=mock_browser,
+        ),
+        # A non-nightly build probes whether another host answers for
+        # musicassistant.local before claiming the name. The probe runs against
+        # the mocked zeroconf above, whose loop is a Mock, so answer it directly:
+        # no other host uses the name.
+        patch(
+            "music_assistant.controllers.discovery.controller.AddressResolver",
+            return_value=MagicMock(
+                addresses_by_version=lambda *_: [],
+                async_request=AsyncMock(return_value=False),
+            ),
         ),
         # the Sendspin server runs its own zeroconf instance: keep it off the network,
         # its mDNS probing alone also holds up every boot for over a second

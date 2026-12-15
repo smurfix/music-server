@@ -8,7 +8,7 @@ import importlib
 import importlib.util
 import sys
 import zipfile
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -29,7 +29,15 @@ pytestmark = pytest.mark.skipif(
 
 # a package of the server's own environment, and a version of it the server does not have
 SERVER_PACKAGE = "orjson"
-SERVER_VERSION = version(SERVER_PACKAGE)
+try:
+    SERVER_VERSION: str | None = version(SERVER_PACKAGE)
+except PackageNotFoundError:
+    # the server may ship a drop-in fork of orjson instead (e.g. meteorjson),
+    # in which case the uv-based dependency tests cannot use it
+    SERVER_VERSION = None
+    pytestmark = pytest.mark.skip(
+        reason=f"{SERVER_PACKAGE} is not installed in this environment"
+    )
 
 
 @pytest.fixture(scope="module")

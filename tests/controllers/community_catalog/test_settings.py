@@ -11,6 +11,7 @@ from music_assistant_models.enums import ConfigEntryType, EventType, ProviderTie
 from music_assistant_models.errors import ActionUnavailable, ResourceTemporarilyUnavailable
 
 from music_assistant.controllers.community_catalog.controller import _INDEX_CHECK
+from music_assistant.controllers.community_catalog.index import catalog_channel
 from music_assistant.controllers.community_catalog.models import CommunityProviderState
 from music_assistant.testing import full_mass_context
 from tests.controllers.community_catalog.conftest import (
@@ -83,7 +84,7 @@ async def test_switching_on(
     with patch.object(mass, "signal_event", wraps=mass.signal_event) as signal_event:
         await _switch(mass, enabled=True)
 
-    assert registry.requests == [("nightly", None)]
+    assert registry.requests == [(catalog_channel(mass.version), None)]
     # once for the switch, once for the index that came in
     assert _events(signal_event) == 2
     delay = mass._tracked_timers[_INDEX_CHECK].when() - mass.loop.time()
@@ -131,7 +132,7 @@ async def test_switching_off(tmp_path: Path, mass: MusicAssistant, registry: Reg
 async def test_refresh(mass: MusicAssistant, registry: Registry) -> None:
     """A refresh fetches now, and signals the list only when the index changed."""
     await _switch(mass, enabled=True)
-    registry.document = catalog_index()
+    registry.document = catalog_index(channel=catalog_channel(mass.version))
     del registry.document["providers"]["blocked_one"]["reason"]
     registry.document["providers"]["blocked_one"]["status"] = "listed"
     registry.etag = '"two"'
@@ -144,7 +145,8 @@ async def test_refresh(mass: MusicAssistant, registry: Registry) -> None:
         await mass.community_catalog.refresh()
         assert _events(signal_event) == 1
 
-    assert registry.requests[1:] == [("nightly", '"one"'), ("nightly", '"two"')]
+    channel = catalog_channel(mass.version)
+    assert registry.requests[1:] == [(channel, '"one"'), (channel, '"two"')]
 
 
 async def test_refresh_while_the_catalog_cannot_be_reached(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import sys
@@ -30,6 +31,10 @@ if TYPE_CHECKING:
 
 # a package that only the test wheels have
 REQUIREMENT = "dev-folder-requirement"
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("uv") is None, reason="uv is not installed in this environment"
+)
+
 PROVIDER_CODE = f"""
 from {REQUIREMENT.replace("-", "_")} import VERSION as REQUIREMENT_VERSION
 

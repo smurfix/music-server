@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -40,7 +41,13 @@ if TYPE_CHECKING:
     from tests.controllers.community_catalog.conftest import GitHub, Registry
 
 MOVED = "moved_one"
-pytestmark = pytest.mark.usefixtures("catalog")
+pytestmark = [
+    pytest.mark.usefixtures("catalog"),
+    # the move flow resolves dependencies through uv, which the test environment must have
+    pytest.mark.skipif(
+        importlib.util.find_spec("uv") is None, reason="uv is not installed in this environment"
+    ),
+]
 
 
 @pytest.fixture

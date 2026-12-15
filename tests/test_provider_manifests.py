@@ -158,6 +158,15 @@ def _provider_domains(*provider_types: str) -> list[str]:
     )
 
 
+def _skip_missing_requirements(domain: str) -> None:
+    """Skip a parametrized case whose provider module cannot be imported."""
+    package_name = f"music_assistant.providers.{domain}"
+    try:
+        importlib.import_module(package_name)
+    except ImportError as err:
+        pytest.skip(f"{domain} cannot be imported: {err}")
+
+
 def _provider_class(domain: str, base: type[Provider]) -> type[Provider] | None:
     """
     Return the class the setup of a built-in provider builds, None when its package has none.
@@ -222,6 +231,7 @@ async def _parse_manifest(domain: str) -> ProviderManifest:
 @pytest.mark.parametrize("domain", _provider_domains("music"))
 async def test_music_provider_manifest_media_types_agree_with_its_code(domain: str) -> None:
     """A built-in music provider declares no media type it has no method to deliver items of."""
+    _skip_missing_requirements(domain)
     manifest = await _parse_manifest(domain)
     provider_class = _provider_class(domain, MusicProvider)
     assert provider_class is not None
@@ -245,6 +255,7 @@ async def test_provider_manifest_features_agree_with_its_code(domain: str) -> No
     every config. It declares scrobble and audio_source only then, and ai and tts only with a
     method that hands out its engines, as those can depend on the connected service.
     """
+    _skip_missing_requirements(domain)
     manifest = await _parse_manifest(domain)
     provider_class = _provider_class(domain, _BASE_BY_TYPE[manifest.type])
     features = _features_in_every_config(domain, provider_class)

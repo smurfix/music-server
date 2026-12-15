@@ -20,6 +20,10 @@ from typing import TYPE_CHECKING, Final
 from aiohttp import hdrs, web
 from music_assistant_models.errors import ActionUnavailable
 
+# aiohttp only ships the Content-Security-Policy header name since 3.14.4;
+# fall back to the literal for older aiohttp (Debian ships 3.14.3)
+_CSP: Final[str] = getattr(hdrs, "CONTENT_SECURITY_POLICY", "Content-Security-Policy")
+
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     has_scope,
     user_auth_context,
@@ -207,12 +211,12 @@ class ProviderPageManager:
         # a policy of the provider is kept next to ours, which it can then only narrow further
         policies = [
             policy
-            for value in response.headers.getall(hdrs.CONTENT_SECURITY_POLICY, [])
+            for value in response.headers.getall(_CSP, [])
             if (policy := _without_reporting(value))
         ]
-        response.headers.popall(hdrs.CONTENT_SECURITY_POLICY, None)
+        response.headers.popall(_CSP, None)
         for policy in [*policies, PAGE_CSP]:
-            response.headers.add(hdrs.CONTENT_SECURITY_POLICY, policy)
+            response.headers.add(_CSP, policy)
         for key, value in PAGE_HEADERS.items():
             response.headers[key] = value
         for key in (*ORIGIN_WIDE_HEADERS, *REPORTING_HEADERS):

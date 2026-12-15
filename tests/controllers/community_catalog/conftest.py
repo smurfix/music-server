@@ -21,8 +21,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from music_assistant.constants import MASS_VERSION
 from music_assistant.controllers.community_catalog import index as index_module
 from music_assistant.controllers.community_catalog import installer as installer_module
+from music_assistant.controllers.community_catalog.index import catalog_channel
 from music_assistant.helpers import ssl as ssl_util
 
 if TYPE_CHECKING:
@@ -40,7 +42,7 @@ ARCHIVE_ROOT = "someone-repo-0123abcd"
 class Registry:
     """What the fixture registry answers, and the requests it received."""
 
-    document: dict[str, Any] | bytes
+    document: dict[str, Any] | bytes | None
     status: int = 200
     etag: str = '"one"'
     delay: float = 0
@@ -208,11 +210,12 @@ async def serve(app: web.Application, ssl_context: ssl.SSLContext | None) -> Asy
 @pytest.fixture
 async def registry(monkeypatch: pytest.MonkeyPatch, tls: Tls) -> AsyncGenerator[Registry]:
     """Serve the fixture index over https at the address the server reads the index from."""
-    registry = Registry(catalog_index())
+    registry = Registry(document=None)
 
     async def serve_index(request: web.Request) -> web.StreamResponse:
         if_none_match = request.headers.get(hdrs.IF_NONE_MATCH)
-        registry.requests.append((request.match_info["channel"], if_none_match))
+        channel = request.match_info["channel"]
+        registry.requests.append((channel, if_none_match))
         await asyncio.sleep(registry.delay)
         if registry.status != 200:
             return web.Response(status=registry.status)
@@ -220,7 +223,10 @@ async def registry(monkeypatch: pytest.MonkeyPatch, tls: Tls) -> AsyncGenerator[
             return web.Response(status=304)
         if isinstance(registry.document, bytes):
             return web.Response(body=registry.document, headers={hdrs.ETAG: registry.etag})
-        return web.json_response(registry.document, headers={hdrs.ETAG: registry.etag})
+        # a test that did not set a document gets an index of the asking server's channel
+        # (nightly in CI, the released channel of a packaged build)
+        document = registry.document or catalog_index(channel=channel)
+        return web.json_response(document, headers={hdrs.ETAG: registry.etag})
 
     https_app, http_app = web.Application(), web.Application()
     for app in (https_app, http_app):

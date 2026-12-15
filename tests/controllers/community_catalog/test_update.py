@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import sys
 from typing import TYPE_CHECKING, Any
@@ -64,7 +65,13 @@ async def setup(mass, manifest, config):
     {setup}
     return PluginProvider(mass, manifest, config)
 """
-pytestmark = pytest.mark.usefixtures("catalog")
+pytestmark = [
+    pytest.mark.usefixtures("catalog"),
+    # the update flow resolves dependencies through uv, which the test environment must have
+    pytest.mark.skipif(
+        importlib.util.find_spec("uv") is None, reason="uv is not installed in this environment"
+    ),
+]
 
 
 async def test_update(tmp_path: Path, registry: Registry, github: GitHub) -> None:
