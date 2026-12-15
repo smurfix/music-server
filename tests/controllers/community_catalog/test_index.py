@@ -59,7 +59,7 @@ async def test_fetch_keeps_the_copy_and_its_etag(
     assert await client.fetch() is True
 
     assert registry.requests == [("nightly", None)]
-    assert json.loads((folder / "index.json").read_bytes()) == registry.document
+    assert json.loads((folder / "index.json").read_bytes()) == catalog_index()
     assert json.loads((folder / "state.json").read_bytes()) == {
         "schema": 1,
         "index_etag": registry.etag,

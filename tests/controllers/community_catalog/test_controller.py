@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import importlib.util
 import json
 import sys
 from contextlib import asynccontextmanager
@@ -56,6 +58,13 @@ from music_assistant.models.plugin import PluginProvider
 async def setup(mass, manifest, config):
     return PluginProvider(mass, manifest, config)
 """
+# every test of this module installs a community provider, which resolves
+# dependencies through uv, or boots a server whose community-catalog start shells out to it
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("uv") is None, reason="uv is not installed in this environment"
+)
+
+
 WHY = "https://example.org/why"
 
 
