@@ -5,6 +5,38 @@ export PYBUILD_NAME=music-assistant
 # Only the server's interpreter is needed.
 export PYBUILD_INTERPRETERS=python3.14
 
+# Test modules whose collection imports a provider that needs an optional
+# third-party library which is not Debian-packaged (pyatv, aiosonos, pyblu,
+# pychromecast, alexapy, radios, beat_this). Upstream provisions these into
+# a runtime venv via `uv`.
+PROVIDER_DEPENDENT_TEST_MODULES = \
+  tests/controllers/config/test_playback_method_entry.py \
+  tests/controllers/config/test_playback_quality_entry.py \
+  tests/controllers/player_queues/test_end_of_item_advance.py \
+  tests/controllers/player_queues/test_stream_feeder.py \
+  tests/controllers/provider_proxy/test_radiobrowser.py \
+  tests/controllers/provider_proxy/test_routes.py \
+  tests/controllers/streams/test_audio_analysis_live_sources.py \
+  tests/controllers/streams/test_live_hls_route.py \
+  tests/controllers/streams/test_live_source_codec.py \
+  tests/controllers/streams/test_pcm_passthrough_gate.py \
+  tests/models/test_player_offered_formats.py \
+  tests/models/test_player_playback_method.py \
+  tests/models/test_player_playback_quality_defaults.py \
+  tests/models/test_provider_protocol_capabilities.py \
+  tests/scenarios/test_announcements.py \
+  tests/scenarios/test_availability.py \
+  tests/scenarios/test_commands.py \
+  tests/scenarios/test_group_power_on.py \
+  tests/scenarios/test_group_stop.py \
+  tests/scenarios/test_grouping.py \
+  tests/scenarios/test_harness.py \
+  tests/scenarios/test_paused_live_source.py \
+  tests/scenarios/test_power_control.py \
+  tests/scenarios/test_queue_paused_by_a_stop.py
+
+PROVIDER_DEPENDENT_IGNORES = $(addprefix --ignore=,$(PROVIDER_DEPENDENT_TEST_MODULES))
+
 %:
 	dh $@ --with python3 --buildsystem=pybuild
 
@@ -18,12 +50,18 @@ export PYBUILD_INTERPRETERS=python3.14
 #                                             which shells out to `uv` (not packaged)
 #   - tests/controllers/config/test_setup_flows.py : imports optional provider deps
 #     (pkce, google_drive_api, hue_entertainment, tidal, spotify, ...)
+#   - $(PROVIDER_DEPENDENT_TEST_MODULES) : import a provider module (and thus its
+#     optional dependency) at collection time
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	# Exercise the core server (controllers/helpers/models) with all core deps
 	# installed. Run in parallel (pytest-xdist -n auto) for speed; honor the
 	# pyproject addopts except force-disable caching.
-	python3.14 -m pytest tests \
+	# PYTHONPATH: the pytest plugin tests spawn a subprocess pytest that must
+	# import this source tree's music_assistant (with testing.py), not an
+	# older installed one (pytester only puts its own tmp dir on the path).
+	PYTHONPATH=$(CURDIR) python3.14 -m pytest tests \
+		$(PROVIDER_DEPENDENT_IGNORES) \
 		--ignore=tests/providers \
 		--ignore=tests/integration \
 		--ignore=tests/test_remote_access.py \
