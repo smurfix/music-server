@@ -32,7 +32,6 @@ from music_assistant_models.enums import (
 from music_assistant_models.player import DeviceInfo
 from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.unique_list import UniqueList
-
 from music_assistant.constants import CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY, CONF_PROVIDERS
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.players import PlayerController
@@ -55,7 +54,6 @@ from music_assistant.models.player_state import (
     ProtocolSnapshot,
     StateInputs,
 )
-from music_assistant.providers.sendspin.provider import SendspinProvider
 
 if TYPE_CHECKING:
     import pytest
@@ -244,6 +242,9 @@ def use_real_bridge_holders(sendspin_provider: Any) -> None:
 
     :param sendspin_provider: The mocked or fake Sendspin provider.
     """
+    # Imported here so this helper is usable without the optional aiosendspin dependency
+    from music_assistant.providers.sendspin.provider import SendspinProvider
+
     sendspin_provider._bridge_holders = {}
     sendspin_provider._bridge_waiters = {}
     sendspin_provider._bridge_locks = {}
