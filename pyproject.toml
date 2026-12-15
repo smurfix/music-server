@@ -58,7 +58,7 @@ description = "Music Assistant"
 license = {text = "Apache-2.0"}
 readme = "README.md"
 requires-python = ">=3.14"
-version = "2.10.0.dev2026080903"
+dynamic = ["version"]
 
 [project.optional-dependencies]
 test = [
@@ -115,6 +115,10 @@ zip-safe = false
 
 [tool.setuptools.package-data]
 music_assistant = ["py.typed", "helpers/app_secrets.json"]
+
+[tool.setuptools_scm]
+version_scheme = "only-version"
+local_scheme = "no-local-version"
 
 [tool.ruff]
 fix = true
@@ -309,4 +313,5 @@ torchaudio = {index = "pytorch-cpu"}
 
 [build-system]
 build-backend = "setuptools.build_meta"
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77", "setuptools_scm >= 6.4"]
+
