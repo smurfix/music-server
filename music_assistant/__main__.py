@@ -15,6 +15,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any, Final
 
 from colorlog import ColoredFormatter
@@ -23,7 +24,7 @@ from music_assistant.constants import MASS_LOGGER_NAME, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.diagnostics import install_diagnostics_log_handler
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.logging import activate_log_queue_handler
-from music_assistant.helpers.util import cap_native_thread_pools
+from music_assistant.helpers.util import cap_native_thread_pools, set_model_cache_dirs
 from music_assistant.mass import MusicAssistant
 
 FORMAT_DATE: Final = "%Y-%m-%d"
@@ -43,7 +44,7 @@ def get_arguments() -> argparse.Namespace:
     if xdg_data_home := os.getenv("XDG_DATA_HOME"):
         default_data_dir = os.path.join(xdg_data_home, "music-assistant")
     else:
-        default_data_dir = os.path.join(os.path.expanduser("~"), ".musicassistant")
+        default_data_dir = os.path.join(Path("~").expanduser(), ".musicassistant")
     # determine default cache directory
     if xdg_cache_home := os.getenv("XDG_CACHE_HOME"):
         default_cache_dir = os.path.join(xdg_cache_home, "music-assistant")
@@ -75,6 +76,16 @@ def get_arguments() -> argparse.Namespace:
         "--safe-mode",
         action=argparse.BooleanOptionalAction,
         help="Start in safe mode (core controllers only, no providers)",
+    )
+    parser.add_argument(
+        "--dev-providers-dir",
+        action="append",
+        metavar="path_to_provider_folder",
+        help=(
+            "Directory with provider folders to load, only used in dev mode. "
+            "Pass more than once to load from several directories; on a name "
+            "collision the first-passed directory wins [optional]"
+        ),
     )
 
     return parser.parse_args()
@@ -187,7 +198,7 @@ def _enable_posix_spawn() -> None:
     # and will use fork() instead of posix_spawn() which significantly
     # less efficient. This is a workaround to force posix_spawn()
     # on Alpine Linux which is supported by musl.
-    subprocess._USE_POSIX_SPAWN = os.path.exists(ALPINE_RELEASE_FILE)  # type: ignore[misc]
+    subprocess._USE_POSIX_SPAWN = Path(ALPINE_RELEASE_FILE).exists()  # type: ignore[misc]
 
 
 def _global_loop_exception_handler(_: Any, context: dict[str, Any]) -> None:
@@ -222,12 +233,12 @@ def main() -> None:
     data_dir = args.data_dir
     cache_dir = args.cache_dir
 
-    os.makedirs(data_dir, exist_ok=True)
-    os.makedirs(cache_dir, exist_ok=True)
+    Path(data_dir).mkdir(parents=True, exist_ok=True)
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
 
     # Override options though hass add-on config file
     hass_options_file = os.path.join(data_dir, "options.json")
-    if os.path.isfile(hass_options_file):
+    if Path(hass_options_file).is_file():
         # we are running as a hass add-on
         with open(hass_options_file, "rb") as _file:
             hass_options = json_loads(_file.read())
@@ -236,7 +247,6 @@ def main() -> None:
 
     # prefer value in hass_options
     log_level = hass_options.get("log_level", args.log_level).upper()
-    dev_mode = os.environ.get("PYTHONDEVMODE", "0") == "1"
     safe_mode = bool(
         args.safe_mode or hass_options.get("safe_mode") or os.environ.get("MASS_SAFE_MODE")
     )
@@ -248,6 +258,7 @@ def main() -> None:
     # because those pools read the environment once at load time.
     blas_budget = cap_native_thread_pools()
     LOGGER.debug("Native BLAS/OpenMP thread pools capped to %d thread(s)", blas_budget)
+    set_model_cache_dirs(cache_dir)
 
     # Raise the open-file soft limit to the hard limit so the concurrent provider
     # imports at startup can't exhaust it (default soft=1024 in HAOS add-on containers).
@@ -259,7 +270,14 @@ def main() -> None:
         except (ValueError, OSError) as err:
             LOGGER.warning("Could not raise open-file limit: %s", err)
 
-    mass = MusicAssistant(data_dir, cache_dir, safe_mode)
+    # dict.fromkeys preserves order and drops exact duplicates so passing the flag
+    # twice with the same path reads as one entry downstream
+    dev_providers_dirs = (
+        tuple(dict.fromkeys(str(Path(d).resolve()) for d in args.dev_providers_dir))
+        if args.dev_providers_dir
+        else None
+    )
+    mass = MusicAssistant(data_dir, cache_dir, safe_mode, dev_providers_dirs)
 
     # enable alpine subprocess workaround
     _enable_posix_spawn()
@@ -268,9 +286,6 @@ def main() -> None:
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=32))
         activate_log_queue_handler()
-        if dev_mode or log_level == "DEBUG":
-            loop.set_debug(True)
-            loop.slow_callback_duration = 0.2
         loop.set_exception_handler(_global_loop_exception_handler)
 
         stop_event = asyncio.Event()

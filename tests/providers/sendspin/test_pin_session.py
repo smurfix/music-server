@@ -10,12 +10,22 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from aiosendspin.models.core import PairMethodDescriptor
-from aiosendspin.models.types import PairAbortReason, PairMethod
+from aiosendspin.models.core import (
+    DynamicPairMethodDescriptor,
+    PairMethodDescriptor,
+    SupportedPairMethods,
+)
+from aiosendspin.models.types import (
+    PairAbortReason,
+    PairingCodeFormat,
+    PairMethod,
+)
 from aiosendspin.noise.driver import HandshakeAbortedError
 from aiosendspin.noise.pairing import (
+    InvalidPairingCodeError,
     LocalPairingAbortError,
     PairingError,
+    PairingTimeoutError,
     RemotePairingAbortError,
 )
 
@@ -35,8 +45,19 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 
-def _desc(method: PairMethod, *, locked_out: bool = False) -> PairMethodDescriptor:
-    return PairMethodDescriptor(method=method, locked_out=locked_out)
+def _offer(*methods: PairMethod) -> SupportedPairMethods:
+    """Return a client/hello offer of ``methods``."""
+    return SupportedPairMethods(
+        pairing_psk=PairMethodDescriptor() if PairMethod.PAIRING_PSK in methods else None,
+        static_pairing_code=(
+            PairMethodDescriptor() if PairMethod.STATIC_PAIRING_CODE in methods else None
+        ),
+        dynamic_pairing_code=(
+            DynamicPairMethodDescriptor(out_channels=["display"], formats=["digits"])
+            if PairMethod.DYNAMIC_PAIRING_CODE in methods
+            else None
+        ),
+    )
 
 
 async def _blocked() -> None:
@@ -117,17 +138,28 @@ class _FakeServerApi:
 
     def __init__(
         self,
-        methods: list[PairMethodDescriptor],
+        methods: SupportedPairMethods,
         *,
         await_pin: bool = True,
         gesture: asyncio.Event | None = None,
+        connected: bool = True,
+        rejected_rounds: int = 0,
     ) -> None:
+        self.calls: list[str] = []
+        self.connection = object()
         self._client = cast(
             "SendspinClient",
-            SimpleNamespace(info_or_none=SimpleNamespace(supported_pair_methods=methods)),
+            SimpleNamespace(
+                info_or_none=SimpleNamespace(supported_pair_methods=methods),
+                connection=self.connection,
+                is_connected=connected,
+            ),
         )
         self._await_pin = await_pin
         self._gesture = gesture
+        self._connected = connected
+        self._rejected_rounds = rejected_rounds
+        self.entered_pins: list[str] = []
         self._active_cancel: asyncio.Event | None = None
         self._cancel_requested = False
         self.outcomes: deque[BaseException | None] = deque()
@@ -138,22 +170,33 @@ class _FakeServerApi:
     def get_client(self, client_id: str) -> SendspinClient | None:
         return self._client
 
+    def external_player_key(self, client_id: str) -> str | None:
+        return None
+
     async def initiate_pairing(self, client_id: str, attempt: PairingAttempt) -> None:
+        self.calls.append("pair")
         self.initiate_calls += 1
         self.attempts.append(attempt)
         if self._gesture is not None:
+            if attempt.on_pair_pending is not None:
+                attempt.on_pair_pending("Hold the pairing button")
             await self._gesture.wait()
-        if self._await_pin and attempt.pin_provider is not None:
+        if self._await_pin and attempt.pairing_code_provider is not None:
             if not self._cancel_requested:
                 cancel = asyncio.Event()
                 self._active_cancel = cancel
                 cancel_task = asyncio.ensure_future(cancel.wait())
-                pin_task = asyncio.ensure_future(attempt.pin_provider())
                 try:
-                    await asyncio.wait(
-                        {pin_task, cancel_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
+                    # One round per provider call; a rejected round asks for the PIN again.
+                    for _round in range(self._rejected_rounds + 1):
+                        pin_task = asyncio.ensure_future(attempt.pairing_code_provider())
+                        await asyncio.wait(
+                            {pin_task, cancel_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not pin_task.done():
+                            break
+                        self.entered_pins.append(pin_task.result())
                 finally:
                     cancel_task.cancel()
                     self._active_cancel = None
@@ -178,7 +221,7 @@ def _make_provider(
     provider.mass = cast("MusicAssistant", _FakeMass(asyncio.get_running_loop()))
     provider.server_api = cast("SendspinServer", server_api)
     provider._pin_sessions = {}
-    provider._pairing_config_snapshots = {}
+    provider._held_elsewhere = set()
     provider.logger = logging.getLogger("test.sendspin.pin")
     refreshed: list[str] = []
 
@@ -196,30 +239,51 @@ async def test_session_running_states() -> None:
 
     awaiting_future: asyncio.Future[str] = loop.create_future()
     awaiting = PinPairingSession(
-        client_id="c", method=PairMethod.DYNAMIC_PIN, pin_future=awaiting_future, task=running
+        client_id="c",
+        method=PairMethod.DYNAMIC_PAIRING_CODE,
+        pin_future=awaiting_future,
+        task=running,
     )
     assert awaiting.attempt_running
     assert awaiting.awaiting_pin
-    assert awaiting.awaiting_gesture
+    assert awaiting.awaiting_first_message
+    assert not awaiting.awaiting_gesture
     assert not awaiting.can_retry
     assert not awaiting.finished
+
+    gated = PinPairingSession(
+        client_id="c",
+        method=PairMethod.STATIC_PAIRING_CODE,
+        pin_future=awaiting_future,
+        task=running,
+    )
+    gated.gesture_event.set()
+    assert gated.awaiting_gesture
+    assert not gated.awaiting_first_message
 
     submitted_future: asyncio.Future[str] = loop.create_future()
     submitted_future.set_result("123456")
     submitted_early = PinPairingSession(
-        client_id="c", method=PairMethod.DYNAMIC_PIN, pin_future=submitted_future, task=running
+        client_id="c",
+        method=PairMethod.DYNAMIC_PAIRING_CODE,
+        pin_future=submitted_future,
+        task=running,
     )
     assert submitted_early.attempt_running
     assert not submitted_early.awaiting_pin
-    assert submitted_early.awaiting_gesture
+    assert submitted_early.awaiting_first_message
 
     in_progress = PinPairingSession(
-        client_id="c", method=PairMethod.DYNAMIC_PIN, pin_future=submitted_future, task=running
+        client_id="c",
+        method=PairMethod.DYNAMIC_PAIRING_CODE,
+        pin_future=submitted_future,
+        task=running,
     )
     in_progress.pin_request_event.set()
     assert in_progress.attempt_running
     assert not in_progress.awaiting_pin
     assert not in_progress.awaiting_gesture
+    assert not in_progress.awaiting_first_message
     running.cancel()
 
 
@@ -233,7 +297,7 @@ async def test_session_terminal_states() -> None:
 
     retryable = PinPairingSession(
         client_id="c",
-        method=PairMethod.DYNAMIC_PIN,
+        method=PairMethod.DYNAMIC_PAIRING_CODE,
         pin_future=pin_future,
         task=done,
         retryable=True,
@@ -242,9 +306,10 @@ async def test_session_terminal_states() -> None:
     assert not retryable.finished
     assert not retryable.awaiting_pin
     assert not retryable.awaiting_gesture
+    assert not retryable.awaiting_first_message
 
     terminal = PinPairingSession(
-        client_id="c", method=PairMethod.DYNAMIC_PIN, pin_future=pin_future, task=done
+        client_id="c", method=PairMethod.DYNAMIC_PAIRING_CODE, pin_future=pin_future, task=done
     )
     assert terminal.finished
     assert not terminal.can_retry
@@ -252,7 +317,7 @@ async def test_session_terminal_states() -> None:
 
 async def test_pin_pairing_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """A submitted PIN that succeeds finishes the session and refreshes the player."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)])
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
     provider, refreshed = _make_provider(api, monkeypatch)
     session = await provider.start_pin_pairing("c")
     assert session.awaiting_pin
@@ -266,7 +331,7 @@ async def test_pin_pairing_success(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_pin_submitted_before_gesture(monkeypatch: pytest.MonkeyPatch) -> None:
     """A PIN submitted while the gesture is pending is consumed once the client enters pairing."""
     gesture = asyncio.Event()
-    api = _FakeServerApi([_desc(PairMethod.STATIC_PIN)], gesture=gesture)
+    api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE), gesture=gesture)
     provider, refreshed = _make_provider(api, monkeypatch)
     monkeypatch.setattr(provider_module, "PIN_REQUEST_FEEDBACK_TIMEOUT", 0)
     session = await provider.start_pin_pairing("c")
@@ -286,42 +351,10 @@ async def test_pin_submitted_before_gesture(monkeypatch: pytest.MonkeyPatch) -> 
     assert refreshed == ["c"]
 
 
-async def test_default_prefers_dynamic_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When both PIN methods are offered, the default pick is dynamic."""
-    api = _FakeServerApi([_desc(PairMethod.STATIC_PIN), _desc(PairMethod.DYNAMIC_PIN)])
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c")
-    assert session.method is PairMethod.DYNAMIC_PIN
-    await provider.cancel_pin_pairing("c")
-
-
-async def test_static_override_picks_static_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The static override pairs with the static PIN even when dynamic is offered."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN), _desc(PairMethod.STATIC_PIN)])
-    provider, refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert session.method is PairMethod.STATIC_PIN
-    await _submit_and_settle(provider, "12345678")
-    assert session.finished
-    assert session.error is None
-    assert refreshed == ["c"]
-
-
-async def test_static_override_requires_static_offer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The static override fails when the device does not offer a usable static PIN."""
-    api = _FakeServerApi(
-        [_desc(PairMethod.DYNAMIC_PIN), _desc(PairMethod.STATIC_PIN, locked_out=True)]
-    )
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    with pytest.raises(SecurityActionError) as excinfo:
-        await provider.start_pin_pairing("c", static=True)
-    assert excinfo.value.alert_key == "pairing_error_locked_out"
-
-
 async def test_pin_mismatch_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     """A PIN mismatch leaves the session retryable, parked, with an idle deadline armed."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)])
-    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PIN_MISMATCH))
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
+    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PAIRING_CODE_MISMATCH))
     provider, refreshed = _make_provider(api, monkeypatch)
     session = await provider.start_pin_pairing("c")
     await _submit_and_settle(provider, "000000")
@@ -335,17 +368,16 @@ async def test_pin_mismatch_is_retryable(monkeypatch: pytest.MonkeyPatch) -> Non
 
 async def test_retry_resumes_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
     """A same-mode retry reuses the session and can then succeed."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)])
-    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PIN_MISMATCH))
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
+    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PAIRING_CODE_MISMATCH))
     provider, refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", verify=True)
+    session = await provider.start_pin_pairing("c")
     await _submit_and_settle(provider, "000000")
     assert session.can_retry
 
-    same = await provider.start_pin_pairing("c", verify=True)
+    same = await provider.start_pin_pairing("c")
     assert same is session
-    assert session.verify is True
-    assert session.method is PairMethod.DYNAMIC_PIN
+    assert session.method is PairMethod.DYNAMIC_PAIRING_CODE
     assert session.error is None
     assert not session.retryable
     assert _pin_idle_task_id("c") not in _timers(provider)
@@ -359,60 +391,12 @@ async def test_retry_resumes_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
     assert refreshed == ["c"]
 
 
-async def test_parked_mode_mismatch_restarts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stale parked session never resumes under a different mode."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)])
-    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PIN_MISMATCH))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", verify=True)
-    await _submit_and_settle(provider, "000000")
-    assert session.can_retry
-
-    fresh = await provider.start_pin_pairing("c")
-    assert fresh is not session
-    assert fresh.verify is False
-    assert api.end_pairing_calls == 1
-    assert api.initiate_calls == 2
-
-
-async def test_parked_static_session_not_resumed_by_default_mode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A parked static-PIN session is not resumed by a later dynamic-first request."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN), _desc(PairMethod.STATIC_PIN)])
-    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PIN_MISMATCH))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert session.method is PairMethod.STATIC_PIN
-    await _submit_and_settle(provider, "00000000")
-    assert session.can_retry
-
-    fresh = await provider.start_pin_pairing("c")
-    assert fresh is not session
-    assert fresh.method is PairMethod.DYNAMIC_PIN
-    assert api.end_pairing_calls == 1
-
-
-async def test_running_mode_mismatch_raises_concurrent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An attempt in flight with a different mode cannot be co-opted."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)])
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c")
-    assert session.attempt_running
-
-    with pytest.raises(SecurityActionError) as excinfo:
-        await provider.start_pin_pairing("c", verify=True)
-    assert excinfo.value.alert_key == "pairing_error_concurrent"
-    assert provider.get_pin_session("c") is session
-    await provider.cancel_pin_pairing("c")
-
-
 async def test_retry_awaits_gesture_again(monkeypatch: pytest.MonkeyPatch) -> None:
     """A retried attempt waits for the client's pair-init anew."""
     gesture = asyncio.Event()
     gesture.set()
-    api = _FakeServerApi([_desc(PairMethod.STATIC_PIN)], gesture=gesture)
-    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PIN_MISMATCH))
+    api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE), gesture=gesture)
+    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PAIRING_CODE_MISMATCH))
     provider, _refreshed = _make_provider(api, monkeypatch)
     monkeypatch.setattr(provider_module, "PIN_REQUEST_FEEDBACK_TIMEOUT", 0)
     session = await provider.start_pin_pairing("c")
@@ -431,24 +415,121 @@ async def test_retry_awaits_gesture_again(monkeypatch: pytest.MonkeyPatch) -> No
     assert session.error is None
 
 
-async def test_locked_out_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A locked-out abort is terminal and unparks the connection immediately."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)], await_pin=False)
-    api.outcomes.append(RemotePairingAbortError(PairAbortReason.LOCKED_OUT))
+async def test_pairing_timeout_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A device that never answers leaves the session retryable, with the connection intact."""
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE), await_pin=False)
+    api.outcomes.append(PairingTimeoutError("client/pair-init did not arrive in time"))
     provider, _refreshed = _make_provider(api, monkeypatch)
     session = await provider.start_pin_pairing("c")
     assert session.task is not None
     await session.task
+    assert session.can_retry
+    assert isinstance(session.error, PairingTimeoutError)
+    assert _pin_idle_task_id("c") in _timers(provider)
+    # aiosendspin already left pairing in band, so the provider must not force it.
+    assert api.end_pairing_calls == 0
+
+
+async def test_rejected_pin_is_asked_again_within_the_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dynamic-PIN round the device rejects keeps the attempt and asks for a new PIN."""
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE), rejected_rounds=1)
+    provider, refreshed = _make_provider(api, monkeypatch)
+    session = await provider.start_pin_pairing("c")
+    provider.submit_pin("c", "111111")
+    await asyncio.wait_for(session.wait_pin_outcome(), 1)
+    assert session.pin_rejected
+    assert session.awaiting_pin
+
+    await _submit_and_settle(provider, "123456")
+    assert api.entered_pins == ["111111", "123456"]
+    assert api.initiate_calls == 1
     assert session.finished
-    assert not session.can_retry
-    assert isinstance(session.error, RemotePairingAbortError)
-    assert _pin_idle_task_id("c") not in _timers(provider)
-    assert api.end_pairing_calls == 1
+    assert refreshed == ["c"]
+
+
+async def test_malformed_pin_leaves_a_retryable_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A malformed PIN ends pairing but keeps the connection, so the session retries in place."""
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
+    api.outcomes.append(InvalidPairingCodeError("dynamic pairing code must be exactly 6 digits"))
+    provider, _refreshed = _make_provider(api, monkeypatch)
+    session = await provider.start_pin_pairing("c")
+    await _submit_and_settle(provider, "12345")
+    assert session.can_retry
+    assert isinstance(session.error, InvalidPairingCodeError)
+    assert _pin_idle_task_id("c") in _timers(provider)
+    assert api.end_pairing_calls == 0
+
+
+async def test_dynamic_pin_attempt_requests_digits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dynamic-PIN attempt asks for the digits format the operator can type."""
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
+    provider, _refreshed = _make_provider(api, monkeypatch)
+    await provider.start_pin_pairing("c")
+    assert api.attempts[0].pairing_format is PairingCodeFormat.DIGITS
+    assert api.attempts[0].on_pair_pending is not None
+    await _submit_and_settle(provider, "123456")
+
+
+async def test_static_pin_attempt_carries_no_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The emission format is dynamic-PIN only."""
+    api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE))
+    provider, _refreshed = _make_provider(api, monkeypatch)
+    await provider.start_pin_pairing("c")
+    assert api.attempts[0].pairing_format is None
+    await _submit_and_settle(provider, "12345678")
+
+
+async def test_dynamic_pin_offered_only_as_qr_code_is_not_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The operator can only type digits, so a QR-only dynamic offer leaves no PIN method."""
+    offer = _offer(PairMethod.PAIRING_PSK)
+    offer.dynamic_pairing_code = DynamicPairMethodDescriptor(
+        out_channels=["display"], formats=["qr_code"]
+    )
+    api = _FakeServerApi(offer)
+    provider, _refreshed = _make_provider(api, monkeypatch)
+    with pytest.raises(SecurityActionError) as excinfo:
+        await provider.start_pin_pairing("c")
+    assert excinfo.value.alert_key == "pairing_error_no_pin_method"
+    assert api.initiate_calls == 0
+
+
+async def test_gesture_signal_tracks_the_window_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pair-pending moves the session from the first-message wait to the gesture wait."""
+    gesture = asyncio.Event()
+    api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE), gesture=gesture)
+    provider, _refreshed = _make_provider(api, monkeypatch)
+    monkeypatch.setattr(provider_module, "PIN_REQUEST_FEEDBACK_TIMEOUT", 0)
+    session = await provider.start_pin_pairing("c")
+    await asyncio.sleep(0)
+    assert session.awaiting_gesture
+    assert not session.awaiting_first_message
+
+    gesture.set()
+    await _submit_and_settle(provider, "12345678")
+    assert session.finished
+
+
+async def test_disconnected_device_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A device that only left its hello behind is refused."""
+    api = _FakeServerApi(
+        _offer(PairMethod.STATIC_PAIRING_CODE),
+        await_pin=False,
+        connected=False,
+    )
+    provider, _refreshed = _make_provider(api, monkeypatch)
+    with pytest.raises(SecurityActionError) as excinfo:
+        await provider.start_pin_pairing("c")
+    assert excinfo.value.alert_key == "pairing_error_not_connected"
+    assert api.calls == []
 
 
 async def test_local_user_cancel_records_no_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Our own end_pairing cancel is not surfaced as an error."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)], await_pin=False)
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE), await_pin=False)
     api.outcomes.append(LocalPairingAbortError(PairAbortReason.USER_CANCELLED))
     provider, refreshed = _make_provider(api, monkeypatch)
     session = await provider.start_pin_pairing("c")
@@ -462,7 +543,7 @@ async def test_local_user_cancel_records_no_error(monkeypatch: pytest.MonkeyPatc
 
 async def test_remote_user_cancel_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     """A cancel initiated on the device is retryable from the operator's side."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)], await_pin=False)
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE), await_pin=False)
     api.outcomes.append(RemotePairingAbortError(PairAbortReason.USER_CANCELLED))
     provider, _refreshed = _make_provider(api, monkeypatch)
     session = await provider.start_pin_pairing("c")
@@ -476,7 +557,7 @@ async def test_remote_user_cancel_is_retryable(monkeypatch: pytest.MonkeyPatch) 
 
 async def test_non_abort_failure_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     """A non-abort failure is terminal and does not call end_pairing (server disconnected)."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)], await_pin=False)
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE), await_pin=False)
     api.outcomes.append(PairingError("boom"))
     provider, refreshed = _make_provider(api, monkeypatch)
     session = await provider.start_pin_pairing("c")
@@ -491,7 +572,7 @@ async def test_non_abort_failure_is_terminal(monkeypatch: pytest.MonkeyPatch) ->
 
 async def test_cancel_pin_pairing_ends_and_pops(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cancelling ends pairing, drops the session, and refreshes the player."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)])
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
     provider, refreshed = _make_provider(api, monkeypatch)
     session = await provider.start_pin_pairing("c")
     assert session.awaiting_pin
@@ -503,12 +584,12 @@ async def test_cancel_pin_pairing_ends_and_pops(monkeypatch: pytest.MonkeyPatch)
 
 async def test_pair_with_token_failure_unparks(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed token pairing unparks the connection and re-raises."""
-    api = _FakeServerApi([], await_pin=False)
-    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PIN_MISMATCH))
+    api = _FakeServerApi(_offer(), await_pin=False)
+    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PAIRING_CODE_MISMATCH))
     provider, refreshed = _make_provider(api, monkeypatch)
     monkeypatch.setattr(
         provider_module,
-        "decode_token",
+        "decode_psk_token",
         lambda _value: SimpleNamespace(client_id="c", pairing_psk=b"\x00" * 32),
     )
     with pytest.raises(RemotePairingAbortError):
@@ -521,12 +602,12 @@ async def test_pair_with_token_rejected_maps_to_pairing_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A token the client does not accept surfaces as a friendly PairingError."""
-    api = _FakeServerApi([], await_pin=False)
+    api = _FakeServerApi(_offer(), await_pin=False)
     api.outcomes.append(HandshakeAbortedError("expected Noise message 2 (TEXT), got CLOSE"))
     provider, refreshed = _make_provider(api, monkeypatch)
     monkeypatch.setattr(
         provider_module,
-        "decode_token",
+        "decode_psk_token",
         lambda _value: SimpleNamespace(client_id="c", pairing_psk=b"\x00" * 32),
     )
     with pytest.raises(PairingError, match="the token was rejected by the device"):
@@ -538,7 +619,7 @@ async def test_pair_with_token_rejected_maps_to_pairing_error(
 
 async def test_pair_with_token_malformed_token(monkeypatch: pytest.MonkeyPatch) -> None:
     """A token that fails to decode surfaces as an invalid-token alert without pairing."""
-    api = _FakeServerApi([], await_pin=False)
+    api = _FakeServerApi(_offer(), await_pin=False)
     provider, refreshed = _make_provider(api, monkeypatch)
     with pytest.raises(SecurityActionError) as excinfo:
         await provider.pair_with_token("c", "not-a-token")
@@ -551,7 +632,7 @@ async def test_pair_with_token_rejected_while_pin_attempt_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A token submitted while a PIN attempt is running is rejected without a second attempt."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)])
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
     provider, refreshed = _make_provider(api, monkeypatch)
     session = await provider.start_pin_pairing("c")
     assert session.attempt_running
@@ -565,11 +646,11 @@ async def test_pair_with_token_rejected_while_pin_attempt_runs(
 
 async def test_pair_with_token_success_refreshes(monkeypatch: pytest.MonkeyPatch) -> None:
     """A successful token pairing refreshes the player without unparking."""
-    api = _FakeServerApi([], await_pin=False)
+    api = _FakeServerApi(_offer(), await_pin=False)
     provider, refreshed = _make_provider(api, monkeypatch)
     monkeypatch.setattr(
         provider_module,
-        "decode_token",
+        "decode_psk_token",
         lambda _value: SimpleNamespace(client_id="c", pairing_psk=b"\x00" * 32),
     )
     await provider.pair_with_token("c", "tok")
@@ -577,14 +658,31 @@ async def test_pair_with_token_success_refreshes(monkeypatch: pytest.MonkeyPatch
     assert refreshed == ["c"]
 
 
+async def test_token_attempt_is_bound_to_the_token_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pairing PSK is offered only to the client the token names."""
+    api = _FakeServerApi(_offer(), await_pin=False)
+    provider, _refreshed = _make_provider(api, monkeypatch)
+    monkeypatch.setattr(
+        provider_module,
+        "decode_psk_token",
+        lambda _value: SimpleNamespace(client_id="c", pairing_psk=b"\x01" * 32),
+    )
+    await provider.pair_with_token("c", "tok", owner="user:1")
+    attempt = api.attempts[0]
+    assert attempt.method is PairMethod.PAIRING_PSK
+    assert attempt.client_id == "c"
+    assert attempt.pairing_psk == b"\x01" * 32
+    assert attempt.owner == "user:1"
+
+
 async def test_idle_timeout_restores_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     """An abandoned retryable session is terminated and the connection restored."""
-    api = _FakeServerApi([_desc(PairMethod.DYNAMIC_PIN)], await_pin=False)
+    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE), await_pin=False)
     provider, refreshed = _make_provider(api, monkeypatch)
     monkeypatch.setattr(provider_module, "PIN_RETRY_IDLE_TIMEOUT", 0)
     session = PinPairingSession(
         client_id="c",
-        method=PairMethod.DYNAMIC_PIN,
+        method=PairMethod.DYNAMIC_PAIRING_CODE,
         pin_future=asyncio.get_running_loop().create_future(),
         retryable=True,
     )
