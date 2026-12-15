@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from music_assistant_models.enums import AlbumType, ContentType, ExternalID, ImageType, MediaType
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError, RateLimited
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -21,6 +21,8 @@ from music_assistant_models.media_items import (
     Track,
 )
 from music_assistant_models.unique_list import UniqueList
+
+from music_assistant.helpers.throttle_retry import parse_retry_after, throttle_with_retries
 
 from .constants import (
     API_BASE_URL,
@@ -37,9 +39,12 @@ from .constants import (
 if TYPE_CHECKING:
     from music_assistant.models.music_provider import MusicProvider
 
+    from .provider import PhishInProvider
 
+
+@throttle_with_retries
 async def api_request(
-    provider: MusicProvider,
+    provider: PhishInProvider,
     endpoint: str,
     params: dict[str, Any] | None = None,
 ) -> Any:
@@ -53,7 +58,12 @@ async def api_request(
             timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
         ) as response:
             if response.status == 404:
-                raise MediaNotFoundError(f"Resource not found: {url}")
+                raise MediaNotFoundError(f"Resource not found: {url}")  # noqa: TRY301 - re-raised by except below
+            if response.status == 429:
+                raise RateLimited(
+                    "Phish.in rate limit",
+                    backoff_time=parse_retry_after(response.headers.get(aiohttp.hdrs.RETRY_AFTER)),
+                )
             response.raise_for_status()
             return await response.json()
     except MediaNotFoundError:
@@ -414,7 +424,7 @@ def parse_search_results(
 
         return song_title
 
-    artists: list[Artist] = _parse_artists(provider, media_types)
+    artists: list[Artist] = _parse_artists(provider, media_types, search_term)
     albums: list[Album] = _parse_albums(provider, search_data, media_types, contains_search_term)
     tracks: list[Track] = _parse_tracks(
         provider, search_data, media_types, contains_search_term, strip_performance_indicators
@@ -426,10 +436,14 @@ def parse_search_results(
     return artists, albums, tracks, playlists
 
 
-def _parse_artists(provider: MusicProvider, media_types: list[MediaType]) -> list[Artist]:
+def _parse_artists(
+    provider: MusicProvider, media_types: list[MediaType], search_term: str
+) -> list[Artist]:
     """Parse artists from search results."""
     artists: list[Artist] = []
-    if MediaType.ARTIST in media_types:
+    # Phish.in hosts a single artist and its api has no artist search, so only
+    # claim a match when the query is the start of its name.
+    if MediaType.ARTIST in media_types and PHISH_ARTIST_NAME.lower().startswith(search_term):
         metadata = MediaItemMetadata(
             images=UniqueList(
                 [

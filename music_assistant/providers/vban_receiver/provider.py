@@ -10,11 +10,12 @@ from uuid import uuid4
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType, StreamType
-from music_assistant_models.errors import AudioError, MediaNotFoundError, SetupFailedError
+from music_assistant_models.errors import MediaNotFoundError, SetupFailedError
 from music_assistant_models.media_items import AudioFormat, AudioSource, ProviderMapping
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.constants import (
+    CONF_ALLOW_AUDIO_ANALYSIS,
     CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_ENTRY_WARN_PREVIEW,
@@ -66,7 +67,7 @@ class VBANReceiverProvider(PluginProvider):
         super().__init__(mass, manifest, config, SUPPORTED_FEATURES)
         # Setup values fall back to legacy option values for existing instances.
         self._bind_port: int = cast("int", self.get_setup_value(CONF_BIND_PORT) or DEFAULT_UDP_PORT)
-        self._bind_ip: str = cast("str", self.get_setup_value(CONF_BIND_IP) or "0.0.0.0")
+        self._bind_ip: str = cast("str", self.get_setup_value(CONF_BIND_IP) or "0.0.0.0")  # noqa: S104 - user-configurable bind address
         self._sender_host: str = cast("str", self.get_setup_value(CONF_SENDER_HOST) or "127.0.0.1")
         self._vban_stream_name: str = cast(
             "str", self.get_setup_value(CONF_VBAN_STREAM_NAME) or "Network AUX"
@@ -98,7 +99,7 @@ class VBANReceiverProvider(PluginProvider):
         self._udp_socket_fut: asyncio.Future[Any] | None = None
         self._stats_reporter: VBANStatsReporter | None = None
         self._active_stream_id: str = ""
-        self._in_use_by_queue: str | None = None
+        self._in_use_by_player: str | None = None
         # _active_session_id is the controller-provided token for the current
         # stream request — used to reject stale on_source_unselected callbacks
         # after a same-queue reconnect supersedes the previous request.
@@ -114,7 +115,7 @@ class VBANReceiverProvider(PluginProvider):
         self._audio_source = AudioSource(
             item_id=AUDIO_SOURCE_ID,
             provider=self.instance_id,
-            name=f"{self.manifest.name}: {self._vban_stream_name}",
+            name=self.name,
             provider_mappings={
                 ProviderMapping(
                     item_id=AUDIO_SOURCE_ID,
@@ -128,15 +129,20 @@ class VBANReceiverProvider(PluginProvider):
             can_next_previous=False,
             exclusive=True,
             allow_external_trigger=False,
-            # MA opens the UDP listener on demand; get_audio_stream raises if
-            # the configured sender never sends
             can_initiate=True,
+            allow_audio_analysis=bool(self.config.get_value(CONF_ALLOW_AUDIO_ANALYSIS, True)),
         )
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return runtime options for this provider."""
         return (
             CONF_ENTRY_WARN_PREVIEW,
+            ConfigEntry(
+                key=CONF_ALLOW_AUDIO_ANALYSIS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=True,
+                required=False,
+            ),
             ConfigEntry(
                 key=CONF_VBAN_QUEUE_STRATEGY,
                 type=ConfigEntryType.STRING,
@@ -201,9 +207,9 @@ class VBANReceiverProvider(PluginProvider):
 
         self._cancel_stats_reporter()
 
-        if self._in_use_by_queue:
+        if self._in_use_by_player:
             # Allow the running stream to stop cleanly
-            self._in_use_by_queue = None
+            self._in_use_by_player = None
             await asyncio.sleep(1)
 
         if self._vban_receiver:
@@ -212,7 +218,7 @@ class VBANReceiverProvider(PluginProvider):
             if self._udp_socket_fut:
                 try:
                     await self._udp_socket_fut
-                except Exception as err:
+                except OSError as err:
                     self.logger.debug("Error while closing UDP transport: %s", err)
                 else:
                     self.logger.debug("Closed UDP transport")
@@ -228,11 +234,9 @@ class VBANReceiverProvider(PluginProvider):
         """
         Return StreamDetails for streaming the VBAN PCM audio to a queue.
 
-        Side-effect-free: ownership is claimed in on_source_selected (which the
-        streams controller fires before this method on the actual stream
-        request). Keeping this idempotent means preload paths like
-        player_queues._load_item can fetch streamdetails without claiming the
-        source and blocking a subsequent cross-queue handoff.
+        Side-effect-free: ownership is claimed in on_source_selected, which the
+        streams controller fires before this method on every stream request;
+        this method runs once per session.
         """
         if item_id != AUDIO_SOURCE_ID:
             raise MediaNotFoundError(f"Unknown AudioSource: {item_id}")
@@ -256,9 +260,9 @@ class VBANReceiverProvider(PluginProvider):
         assert self._udp_socket_fut  # for type checking
         _stream_id = str(uuid4())
         self._active_stream_id = _stream_id
-        consumer_queue = self._in_use_by_queue
+        consumer_queue = self._in_use_by_player
         # Snapshot the active session id so a same-queue reconnect (which
-        # refreshes _active_session_id but not _in_use_by_queue) supersedes
+        # refreshes _active_session_id but not _in_use_by_player) supersedes
         # this stream: the loop exits and the finally release skips so it
         # doesn't clobber the new session's claim.
         captured_session_id = self._active_session_id
@@ -280,7 +284,7 @@ class VBANReceiverProvider(PluginProvider):
 
         try:
             while True:
-                if self._in_use_by_queue != consumer_queue:
+                if self._in_use_by_player != consumer_queue:
                     self.logger.debug(
                         "Stopping VBAN PCM audio stream receiver: %s - Reason: plugin is no "
                         "longer in use by queue %s",
@@ -328,15 +332,6 @@ class VBANReceiverProvider(PluginProvider):
                         )
                     yield packet.body.data
                 except TimeoutError:
-                    # cold-start: fail fast if the configured sender never sends
-                    if not _stream_acquired:
-                        raise AudioError(
-                            f"VBAN sender {self._sender_host!r} did not send any packets "
-                            f"on stream {self._vban_stream_name!r}",
-                            translation_key="no_packets",
-                            translation_owner=self.translation_owner,
-                            translation_args=[self._sender_host, self._vban_stream_name],
-                        ) from None
                     continue
                 except asyncio.QueueShutDown:
                     self.logger.error(
@@ -351,48 +346,47 @@ class VBANReceiverProvider(PluginProvider):
             # teardown after a same-queue reconnect doesn't clear the new
             # session's claim.
             if (
-                self._in_use_by_queue == consumer_queue
+                self._in_use_by_player == consumer_queue
                 and self._active_session_id == captured_session_id
             ):
-                self._in_use_by_queue = None
+                self._in_use_by_player = None
             self.logger.debug("Stopped VBAN PCM audio stream receiver: %s", _stream_details)
 
     async def on_source_selected(
-        self, source_id: str, player_id: str, queue_id: str, stream_session_id: str
+        self, source_id: str, player_id: str, owner_player_id: str, stream_session_id: str
     ) -> None:
         """Claim the source for this queue and let any prior stream wind down."""
         if source_id != AUDIO_SOURCE_ID:
             return
-        # Claim ownership for this queue. The lock lives here (not in
-        # get_stream_details) so preload paths can fetch streamdetails without
-        # accidentally blocking a subsequent cross-queue handoff at the actual
-        # stream request. There is no cmd_stop on a previous player like the
-        # Spotify Connect / AirPlay / Yandex receivers do: VBAN is a purely
+        # Claim ownership for this player. The lock lives here (not in
+        # get_stream_details) because this hook runs for every stream request,
+        # get_stream_details only once per session. There is no cmd_stop on a
+        # previous player like the Spotify Connect / AirPlay / Yandex receivers do: VBAN is a purely
         # passive UDP receiver with no concept of an "active player" — the
         # previous queue's get_audio_stream loop notices the queue change on
         # its 1s timeout and exits cleanly on its own.
-        self._in_use_by_queue = queue_id
+        self._in_use_by_player = owner_player_id
         # Record this request's session id so a later on_source_unselected can
         # tell whether it is the live teardown or a stale callback from a
         # superseded same-queue request.
         self._active_session_id = stream_session_id
 
     async def on_source_unselected(
-        self, source_id: str, queue_id: str, stream_session_id: str
+        self, source_id: str, owner_player_id: str, stream_session_id: str
     ) -> None:
         """Release the queue-scoped exclusive claim when MA tears down the stream."""
         if source_id != AUDIO_SOURCE_ID:
             return
         # Reject stale callbacks: only release if this is still the active
-        # session. A queue_id check alone is not sufficient — same-queue
+        # session. A owner_player_id check alone is not sufficient — same-queue
         # reconnects (player drops + reopens the same stream URL before the
         # original request's finally fires) would otherwise let the old
         # request's late callback clear the live claim of the new stream.
         if self._active_session_id != stream_session_id:
             return
         self._active_session_id = None
-        if self._in_use_by_queue == queue_id:
-            self._in_use_by_queue = None
+        if self._in_use_by_player == owner_player_id:
+            self._in_use_by_player = None
 
     def _cancel_stats_reporter(self, instance_id: str | None = None) -> None:
         """Cancel a running stats reporter."""

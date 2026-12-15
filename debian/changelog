@@ -1,3 +1,9 @@
+music-assistant (2.11.0.0) smurf; urgency=medium
+
+  * Merge -dev, 2.11.0rc10
+
+ -- Matthias Urlichs <matthias@urlichs.de>  Tue, 15 Dec 2026 15:32:49 +0100
+
 music-assistant (2.10.0.dev2026080903-11) unstable; urgency=medium
 
   * *Sigh*

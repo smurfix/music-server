@@ -2,13 +2,21 @@
 
 import asyncio
 import hashlib
+import logging
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
 from music_assistant_models.enums import ImageType
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    ProviderUnavailableError,
+    RetriesExhausted,
+)
 from music_assistant_models.media_items import (
     MediaItemImage,
     MediaItemMetadata,
@@ -42,6 +50,7 @@ from music_assistant.helpers.images import (
     is_svg_data,
     player_image_url,
 )
+from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 
 
 @pytest.fixture
@@ -56,6 +65,40 @@ async def metadata_controller(
     pure helper tests here, which need neither a controller nor a cache database.
     """
     return metadata_controller
+
+
+@pytest.fixture(autouse=True)
+def _reset_image_caches() -> Iterator[None]:
+    """Isolate the module-level image caches between tests."""
+    images_helper._thumb_memory_cache.clear()
+    images_helper._source_memory_cache.clear()
+    images_helper._failed_sources.clear()
+    yield
+    images_helper._thumb_memory_cache.clear()
+    images_helper._source_memory_cache.clear()
+    images_helper._failed_sources.clear()
+
+
+def _fake_image_provider(instance_id: str, resolved_path: str) -> LocalFileSystemProvider:
+    """
+    Build a bare filesystem provider that resolves any image path to the file at `resolved_path`.
+
+    A real provider instance is used rather than a mock so the image helpers resolve the
+    path through the provider's own `resolve_image`.
+
+    :param instance_id: Instance id to register the provider under.
+    :param resolved_path: Absolute path of the file every image path resolves to.
+    """
+    provider = LocalFileSystemProvider.__new__(LocalFileSystemProvider)
+    provider.config = MagicMock(instance_id=instance_id)
+    provider.manifest = MagicMock(domain="filesystem_local")
+    provider.logger = MagicMock()
+    provider.available = True
+    # the image data itself, like the provider's own resolve_image returns
+    provider.resolve_image = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda _path: Path(resolved_path).read_bytes()
+    )
+    return provider
 
 
 async def _wait_for_persisted_image_id(
@@ -248,6 +291,43 @@ async def test_serialize_twice_hashes_once_and_persists_once(
     for image_id in expected_ids:
         await _wait_for_persisted_image_id(metadata_controller, image_id)
     assert sorted(persist_calls) == expected_ids
+
+
+async def test_proxy_id_only_for_images_the_server_can_serve(
+    metadata_controller: MetaDataController, tmp_path: Path
+) -> None:
+    """A local image gets a proxy_id only while its provider is loaded and available."""
+    loaded = _fake_image_provider("filesystem_local--loaded", str(tmp_path / "cover.jpg"))
+    unavailable = _fake_image_provider("filesystem_local--down", str(tmp_path / "cover.jpg"))
+    unavailable.available = False
+    metadata_controller.mass._providers[loaded.instance_id] = loaded
+    metadata_controller.mass._providers[unavailable.instance_id] = unavailable
+    images = {
+        "loaded": MediaItemImage(type=ImageType.THUMB, path="a.jpg", provider=loaded.instance_id),
+        "unavailable": MediaItemImage(
+            type=ImageType.THUMB, path="a.jpg", provider=unavailable.instance_id
+        ),
+        "not_loaded": MediaItemImage(
+            type=ImageType.THUMB, path="a.jpg", provider="filesystem_local--gone"
+        ),
+        "remote": MediaItemImage(
+            type=ImageType.THUMB,
+            path="https://example.com/a.jpg",
+            provider="filesystem_local--gone",
+            remotely_accessible=True,
+        ),
+    }
+    token = IMAGE_PROXY_ID_RESOLVER.set(metadata_controller.get_image_proxy_id)
+    try:
+        proxy_ids = {key: image.to_dict()["proxy_id"] for key, image in images.items()}
+    finally:
+        IMAGE_PROXY_ID_RESOLVER.reset(token)
+    assert proxy_ids == {
+        "loaded": create_thumb_hash(loaded.instance_id, "a.jpg"),
+        "unavailable": None,
+        "not_loaded": None,
+        "remote": create_thumb_hash("filesystem_local--gone", "https://example.com/a.jpg"),
+    }
 
 
 async def test_persist_skipped_when_row_already_fresh(
@@ -488,6 +568,29 @@ def test_is_svg_data() -> None:
     assert not is_svg_data(b'<?xml version="1.0"?><rss></rss>')
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"\xef\xbb\xbf<?xml version='1.0'?>\n<!-- logo -->\n<svg viewBox='0 0 1 1'/>", True),
+        (b'<!DOCTYPE svg [\n<!ENTITY ns "http://www.w3.org/2000/svg">\n]>\n<svg>', True),
+        (b"<!DOCTYPE html><html><head><svg></svg>", False),
+        (b"<!-- icon --><html><svg></svg>", False),
+        (b"<svgfoo></svgfoo>", False),
+    ],
+)
+def test_is_svg_data_requires_an_svg_root(data: bytes, expected: bool) -> None:
+    """Only a document whose root element is <svg> counts as SVG data."""
+    assert is_svg_data(data) is expected
+
+
+@pytest.mark.parametrize("data", [b"<!---->" * 146, b"<!--" + b"a" * 5000])
+def test_is_svg_data_is_fast_on_adversarial_prologs(data: bytes) -> None:
+    """A prolog that never reaches an <svg> root is rejected without backtracking."""
+    start = time.perf_counter()
+    assert not is_svg_data(data)
+    assert time.perf_counter() - start < 0.5
+
+
 def test_detect_image_content_format() -> None:
     """Image format is sniffed from leading magic bytes (png/jpg/svg)."""
     assert detect_image_content_format(b"\x89PNG\r\n\x1a\n....") == "png"
@@ -565,6 +668,52 @@ async def test_serve_thumbnail_sets_csp_for_svg(
     assert "X-Content-Type-Options" not in jpg_resp.headers
 
 
+async def test_serve_thumbnail_svg_only_serves_svg_data(
+    metadata_controller: MetaDataController, tmp_path: Any
+) -> None:
+    """An svg request serves the source only when it really is an SVG image."""
+    mass = metadata_controller.mass
+    source_path = tmp_path / "source"
+    provider = _fake_image_provider("filesystem_local--svg12345", str(source_path))
+    mass._providers[provider.instance_id] = provider
+
+    svg_data = b'\xef\xbb\xbf<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+    source_path.write_bytes(svg_data)
+    resp = await metadata_controller._serve_thumbnail("logo.svg", provider.instance_id, 0, "svg")
+    assert resp.status == 200
+    assert resp.body == svg_data
+
+    for path, not_svg in (
+        ("data.svg", b'{"not": "an image"}'),
+        ("page.svg", b"<!DOCTYPE html><html><svg></svg></html>"),
+    ):
+        source_path.write_bytes(not_svg)
+        resp = await metadata_controller._serve_thumbnail(path, provider.instance_id, 0, "svg")
+        assert resp.status == 404
+
+
+async def test_serve_thumbnail_logs_an_upstream_outage_without_a_trace(
+    metadata_controller: MetaDataController,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An image source that is temporarily down is a one-line warning and a 404, no trace."""
+
+    async def _fake_resolve(*_args: object, **_kwargs: object) -> tuple[bytes, str]:
+        raise RetriesExhausted("failed after 2 attempts")
+
+    monkeypatch.setattr(metadata_controller, "_resolve_thumbnail", _fake_resolve)
+    caplog.set_level(logging.DEBUG)
+
+    resp = await metadata_controller._serve_thumbnail("mbid", "coverartarchive", 256, "jpg")
+
+    assert resp.status == 404
+    records = [r for r in caplog.records if "Error while fetching image" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].exc_info is None
+
+
 async def test_invalidate_image_cache_end_to_end(
     metadata_controller: MetaDataController, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -613,6 +762,114 @@ async def test_invalidate_image_cache_end_to_end(
     new_palette = await get_palette(mass, image_path, "builtin")
     assert new_palette is not None
     assert new_palette.primary != palette.primary
+
+
+async def test_cached_thumb_survives_an_unavailable_provider(
+    metadata_controller: MetaDataController, tmp_path: Any
+) -> None:
+    """
+    An already-rendered thumbnail is served while its owning provider is unavailable.
+
+    A filesystem provider marks itself unavailable after a single failed scan and only
+    recovers on a later full sync, so art that is already cached must keep being served
+    for the whole of that window.
+    """
+    mass = metadata_controller.mass
+    source_path = tmp_path / "cover.png"
+    Image.new("RGB", (300, 300), (200, 30, 30)).save(str(source_path), "PNG")
+    provider = _fake_image_provider("filesystem_local--abcd1234", str(source_path))
+    mass._providers[provider.instance_id] = provider
+
+    # the relative path is only resolvable through the provider
+    image_id = metadata_controller.compute_image_id(provider.instance_id, "Artist/Album/cover.jpg")
+    request = MagicMock()
+    request.path = f"/imageproxy/{image_id}"
+    request.query = {"size": "256"}
+
+    warm = await metadata_controller.handle_imageproxy(request)
+    assert warm.status == 200
+    assert warm.body
+
+    provider.available = False
+    assert mass.get_provider(provider.instance_id) is None
+    # drop the memory tier so the on-disk thumbnail is what has to answer: that is the
+    # reported scenario, where the art was rendered long before the provider went down
+    images_helper._thumb_memory_cache.clear()
+
+    cold = await metadata_controller.handle_imageproxy(request)
+    assert cold.status == 200
+    assert cold.body == warm.body
+
+
+async def test_unavailable_provider_is_not_cached_as_a_missing_image(
+    metadata_controller: MetaDataController, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unavailable provider is not remembered as a failed source, so recovery is instant."""
+    mass = metadata_controller.mass
+    source_path = tmp_path / "cover.png"
+    Image.new("RGB", (300, 300), (30, 30, 200)).save(str(source_path), "PNG")
+    provider = _fake_image_provider("filesystem_local--efgh5678", str(source_path))
+    provider.available = False
+    mass._providers[provider.instance_id] = provider
+
+    # a provider-relative path is unresolvable without its provider, so none of the
+    # fallback routes may be tried - probing one costs an ffmpeg spawn per request
+    async def _no_embedded_probe(*_args: Any, **_kwargs: Any) -> bytes | None:
+        raise AssertionError("embedded-image probe attempted without a provider")
+
+    monkeypatch.setattr(images_helper, "get_embedded_image", _no_embedded_probe)
+
+    image_path = "Artist/Album/never-fetched.jpg"
+    with pytest.raises(ProviderUnavailableError):
+        await get_image_thumb(mass, image_path, 256, provider.instance_id)
+
+    cache_key = create_thumb_hash(provider.instance_id, image_path)
+    assert cache_key not in images_helper._failed_sources
+
+    # the provider coming back is enough; nothing has to expire first
+    provider.available = True
+    assert await get_image_thumb(mass, image_path, 256, provider.instance_id)
+
+
+async def test_absolute_path_is_read_without_its_provider(
+    metadata_controller: MetaDataController, tmp_path: Any
+) -> None:
+    """
+    An absolute image path stays readable while its provider is unavailable.
+
+    Providers that write their own image files (such as playlist artwork) pair an
+    absolute path with their instance id, and such a file needs no provider to be read.
+    """
+    mass = metadata_controller.mass
+    source_path = tmp_path / "playlist-art.png"
+    Image.new("RGB", (300, 300), (200, 200, 10)).save(str(source_path), "PNG")
+    provider = _fake_image_provider("playlist_metadata--mnop3456", str(source_path))
+    provider.available = False
+    mass._providers[provider.instance_id] = provider
+
+    assert await get_image_thumb(mass, str(source_path), 256, provider.instance_id)
+
+
+async def test_get_thumbnail_reports_unavailable_as_media_not_found(
+    metadata_controller: MetaDataController, tmp_path: Any
+) -> None:
+    """
+    `get_thumbnail` keeps normalizing to one typed error when a provider is unavailable.
+
+    Callers that only mean to skip the artwork catch `MediaNotFoundError`; leaking a
+    different type aborts the whole send they were part of.
+    """
+    mass = metadata_controller.mass
+    source_path = tmp_path / "cover.png"
+    Image.new("RGB", (300, 300), (10, 200, 10)).save(str(source_path), "PNG")
+    provider = _fake_image_provider("filesystem_local--ijkl9012", str(source_path))
+    provider.available = False
+    mass._providers[provider.instance_id] = provider
+
+    with pytest.raises(MediaNotFoundError):
+        await metadata_controller.get_thumbnail(
+            "Artist/Album/cover.jpg", provider.instance_id, size=256
+        )
 
 
 def test_player_image_url_forces_jpeg_on_imageproxy_urls() -> None:

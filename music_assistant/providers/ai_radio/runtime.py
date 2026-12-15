@@ -7,18 +7,17 @@ import asyncio
 import datetime
 import logging
 import random
+import time
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from aiohttp import ClientTimeout
+from aiohttp import ClientError, ClientTimeout
 from music_assistant_models.enums import (
-    EventType,
     ImageType,
     MediaType,
-    PlaybackState,
 )
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import (
@@ -29,51 +28,62 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.controllers.player_queues.helpers import build_queue_item
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.datetime import now, utc
-from music_assistant.helpers.json import json_loads
-from music_assistant.helpers.plugin_engines import resolve_ai_engine, resolve_tts_engine
+from music_assistant.helpers.json import json_dumps, json_loads
+from music_assistant.helpers.plugin_engines import (
+    resolve_ai_engine_setting,
+    resolve_tts_engine,
+    resolve_tts_engine_setting,
+)
 from music_assistant.helpers.uri import create_uri
 
 from .constants import (
     AI_QUERY_TIMEOUT_SECONDS,
+    ATTR_ALLOW_POST,
+    ATTR_HOST_ID,
     ATTR_MAX_CHARS,
     ATTR_PROMPT,
+    ATTR_SECTION_IDS,
     ATTR_SESSION_ID,
+    ATTR_SLOT_WHEN,
     ATTR_STATION_ID,
+    ATTR_WEATHER_REQUIRED,
     ATTR_WEB_SEARCH_MODE,
     CONF_AI_ENGINE,
     CONF_TIMEZONE,
     CONF_TTS_ENGINE,
     CONF_WEATHER_CITY,
     CONF_WEATHER_COUNTRY,
+    CONF_WEATHER_PROVIDER,
+    CONF_WEATHER_TIMEOUT,
     DEFAULT_LLM_INSTRUCTIONS,
     DEFAULT_WEATHER_PROVIDER,
     DEFAULT_WEATHER_TIMEOUT_SECONDS,
     DEFERRED_PLACEHOLDERS,
-    SHOW_START_TIMEOUT_SECONDS,
+    FAHRENHEIT_COUNTRY_CODES,
     TTS_PRONUNCIATION_INSTRUCTIONS,
     VALID_WEB_SEARCH_MODES,
+    WEATHER_PLACEHOLDER_TOKENS,
     WEB_SEARCH_MODE_RANK,
 )
 from .helpers import (
     build_slots,
     coerce_float,
     coerce_int,
+    format_ai_radio_timestamp,
     is_empty_section,
     pick_weighted_choice,
     slugify,
     track_songinfo,
-    utc_now_iso,
 )
 from .models import (
     PlannedSection,
-    SessionState,
     Slot,
 )
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
-    from music_assistant_models.event import MassEvent
     from music_assistant_models.media_items import PlayableMediaItemType
     from music_assistant_models.queue_item import QueueItem
 
@@ -81,290 +91,43 @@ if TYPE_CHECKING:
     from music_assistant.models.plugin import AIEngine, TTSEngine
 
 
+# the sticky queue DJ re-plans on every queue change, so an uncached forecast lookup would
+# add two HTTP round trips to each one. Weather does not move meaningfully within this window
+WEATHER_TOKENS_CACHE_SECONDS = 300
+
+
 class AIRadioRuntimeMixin:
     """Mixin with all runtime logic for AI Radio runs."""
+
+    # (fetched_at, tokens) of the last weather lookup, shared by the show and DJ paths
+    _weather_tokens_cache: tuple[float, dict[str, str]] | None = None
 
     if TYPE_CHECKING:
         mass: MusicAssistant
         config: ProviderConfig
         logger: logging.Logger
-        _sessions: dict[str, SessionState]
 
         def get_setup_value(self, key: str, default: ConfigValueType = None) -> ConfigValueType:
             """Return a value collected by this provider's setup flow."""
 
-    def _set_session_progress(
-        self,
-        session: SessionState,
-        phase: str,
-        **details: Any,
-    ) -> None:
-        """Set progress payload with a stable phase key."""
-        session.progress = {
-            "phase": phase,
-            # Keep legacy key for compatibility with older UI code.
-            "step": phase,
-            **details,
-        }
-
-    async def _run_session(self, session_id: str, station: dict[str, Any]) -> None:
-        """Run one session in the background."""
-        session = self._sessions[session_id]
-        session.started_at = utc_now_iso()
-        self.logger.info(
-            "AI Radio run started: session=%s station=%s",
-            session.session_id,
-            session.station_id,
-        )
-        try:
-            result = await self._run_show(session, station)
-            session.result = result
-            queue_stopped = result.get("ended_reason") == "queue_stopped"
-            session.status = "stopped" if queue_stopped else "completed"
-            self.logger.info(
-                "AI Radio run %s: session=%s station=%s",
-                session.status,
-                session.session_id,
-                session.station_id,
-            )
-        except asyncio.CancelledError:
-            session.status = "stopped"
-            self.logger.info(
-                "AI Radio run cancelled: session=%s station=%s",
-                session.session_id,
-                session.station_id,
-            )
-            raise
-        except Exception as err:
-            session.status = "failed"
-            session.error = str(err).strip() or err.__class__.__name__
-            self.logger.exception("AI Radio session failed: %s", err)
-        finally:
-            session.ended_at = utc_now_iso()
-
-    async def _run_show(
-        self,
-        session: SessionState,
-        station: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Plan and queue the whole show in one pass, then start playback."""
-        station = deepcopy(station)
-        self.logger.debug(
-            "Show starting for station '%s' (%s)",
-            station.get("name", "AI Radio"),
-            station.get("id", ""),
-        )
-        self._set_session_progress(session, "fetch_source_tracks")
-        # runtime_tokens only feeds the require_placeholders_present guards below; its
-        # resolved text is discarded here and re-fetched fresh when each clip renders
-        runtime_tokens = await self._prepare_runtime_tokens(station)
-        player_id = str(station.get("default_player_id") or "").strip()
-        if not player_id:
-            raise MusicAssistantError("AI Radio requires a target player")
-        if not self.mass.players.get_player(player_id):
-            raise MusicAssistantError(f"Unknown target player: {player_id}")
-
-        tracks, playlist_name = await self._fetch_source_tracks(station)
-        tracks = self._apply_source_shuffle(tracks, station)
-        tracks = self._apply_track_duration_limit(tracks, station)
-        if not tracks:
-            raise MusicAssistantError("No source tracks available after applying station limits")
-
-        # a grouped player plays from the group leader's queue, so resolve the
-        # active queue up front and target that one for queueing and polling
-        queue_id = player_id
-        active_queue = self.mass.player_queues.get_active_queue(player_id)
-        if active_queue is not None:
-            queue_id = str(active_queue.queue_id)
-        self.mass.player_queues.clear(queue_id)
-        session.queue_id = queue_id
-
-        # a shuffled queue reorders each batch, scattering sections away from their tracks
-        await self.mass.player_queues.set_shuffle(queue_id, False)
-
-        cumulative_minutes = [0.0]
-        for track in tracks:
-            duration = track.get("duration")
-            seconds = (
-                float(duration) if isinstance(duration, (int, float)) and duration > 0 else 210.0
-            )
-            cumulative_minutes.append(cumulative_minutes[-1] + (seconds / 60.0))
-
-        self._set_session_progress(session, "planning_sections", total_tracks=len(tracks))
-        planned_sections, _history = self._plan_sections(
-            session_id=session.session_id,
-            tracks=tracks,
-            station=station,
-            track_index_offset=0,
-            minute_offset=0.0,
-            history_state={},
-            allowed_slot_when=None,
-            runtime_tokens=runtime_tokens,
-        )
-        queue_items = self._compose_queue_items(
-            queue_id=queue_id,
-            session=session,
-            station=station,
-            tracks=tracks,
-            sections=planned_sections,
-        )
-        if not queue_items:
-            raise MusicAssistantError("No queue entries were generated")
-
-        self._set_session_progress(
-            session,
-            "initializing_queue",
-            total_tracks=len(tracks),
-            queue_entries=len(queue_items),
-            queue_id=queue_id,
-        )
-        # load() stages the items without starting playback, so every clip already carries its
-        # prompt by the time anything can ask for its audio
-        await self.mass.player_queues.load(
-            queue_id,
-            queue_items=queue_items,
-            keep_remaining=False,
-            keep_played=False,
-            shuffle=False,
-        )
-        await self.mass.player_queues.play_index(queue_id, 0)
-        self._set_session_progress(
-            session,
-            "running",
-            total_tracks=len(tracks),
-            queue_entries=len(queue_items),
-            queue_id=queue_id,
-        )
-        has_clips = any(ATTR_SESSION_ID in item.extra_attributes for item in queue_items)
-        ended_reason = await self._await_show_end(
-            session, queue_id, len(queue_items) - 1, has_clips=has_clips
-        )
-        return {
-            "ended_reason": ended_reason,
-            "source_playlist_name": playlist_name,
-            "source_tracks": len(tracks),
-            "queue_id": queue_id,
-            "queue_entries": len(queue_items),
-            "planned_sections": len(planned_sections),
-            "skipped_sections": session.skipped_sections,
-        }
-
-    async def _await_show_end(
-        self, session: SessionState, queue_id: str, last_index: int, *, has_clips: bool
-    ) -> str:
-        """
-        Block until this session's show is over and report why it ended.
-
-        :param session: The session whose clips are in the queue.
-        :param queue_id: The queue playing the show.
-        :param last_index: Queue index of the final entry this session enqueued.
-        :param has_clips: Whether this run enqueued any AI Radio clips at all. A clip-free
-            show (every section was skipped by its rules) must not be mistaken for one whose
-            clips were cleared out from under it, so that rule is skipped entirely here.
-        :return: ``"source_exhausted"`` when the show played out, ``"queue_stopped"`` when the
-            queue was stopped or taken over before reaching the end.
-        :raises MusicAssistantError: if playback never starts within
-            :data:`SHOW_START_TIMEOUT_SECONDS`.
-        """
-        finished = asyncio.Event()
-        playback_started = asyncio.Event()
-        # a queue that has not started yet must never be mistaken for a stopped one
-        playback_seen = False
-        ended_reason = "queue_stopped"
-
-        def _check_show_state() -> None:
-            nonlocal playback_seen, ended_reason
-            queue = self.mass.player_queues.get(queue_id)
-            if queue is None:
-                finished.set()
-                return
-            if queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
-                playback_seen = True
-                playback_started.set()
-            if has_clips and not self._session_has_clips(queue_id, session.session_id):
-                finished.set()
-                return
-            if not playback_seen or queue.state != PlaybackState.IDLE:
-                return
-            # playing out and being stopped both end IDLE, so position is the discriminator
-            current_index = queue.current_index
-            if current_index is not None and current_index >= last_index:
-                ended_reason = "source_exhausted"
-            self.logger.info(
-                "Queue %s went idle at index %s of %s, ending show (%s)",
-                queue_id,
-                current_index,
-                last_index,
-                ended_reason,
-            )
-            finished.set()
-
-        def _on_queue_event(_event: MassEvent) -> None:
-            _check_show_state()
-
-        unsubscribe = self.mass.subscribe(
-            _on_queue_event,
-            (EventType.QUEUE_UPDATED, EventType.QUEUE_ITEMS_UPDATED, EventType.PLAYER_REMOVED),
-            id_filter=queue_id,
-        )
-        try:
-            # the queue may already have gone away, or (for a show with clips) already lost
-            # them, by the time this subscribes; IDLE-after-playout still needs a fresh event,
-            # since playback_seen is not latched yet
-            _check_show_state()
-            await self._await_playback_start(playback_started, finished)
-            await finished.wait()
-        finally:
-            unsubscribe()
-        return ended_reason
-
-    async def _await_playback_start(
-        self, playback_started: asyncio.Event, finished: asyncio.Event
-    ) -> None:
-        """
-        Wait for the show to either start playing or end before it ever did.
-
-        :param playback_started: Set once the queue is first observed playing or paused.
-        :param finished: Set once the show is over, however that came about.
-        :raises MusicAssistantError: if neither happens within
-            :data:`SHOW_START_TIMEOUT_SECONDS`.
-        """
-        if playback_started.is_set() or finished.is_set():
-            return
-        # a player that never comes online (or whose clips all fail) must not pin this
-        # session's "running" status, and its max-concurrent-runs slot, forever
-        wait_tasks = (
-            asyncio.ensure_future(playback_started.wait()),
-            asyncio.ensure_future(finished.wait()),
-        )
-        try:
-            done, _pending = await asyncio.wait(
-                wait_tasks,
-                timeout=SHOW_START_TIMEOUT_SECONDS,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        finally:
-            for task in wait_tasks:
-                if not task.done():
-                    task.cancel()
-        if not done:
+    def _build_program(self, station: dict[str, Any], host: dict[str, Any]) -> dict[str, Any]:
+        """Merge a station and its host into the dict the planner consumes."""
+        sections, missing = self._materialize_sections(list(host.get("section_ids", [])))
+        if missing:
             raise MusicAssistantError(
-                f"Playback did not start within {SHOW_START_TIMEOUT_SECONDS}s"
+                f"Host references unknown sections: {', '.join(sorted(set(missing)))}"
             )
-
-    def _session_has_clips(self, queue_id: str, session_id: str) -> bool:
-        """Return whether any queue item still belongs to the given session."""
-        page_size = 500
-        offset = 0
-        while True:
-            page = self.mass.player_queues.items(queue_id, limit=page_size, offset=offset)
-            if not page:
-                return False
-            if any(item.extra_attributes.get(ATTR_SESSION_ID) == session_id for item in page):
-                return True
-            if len(page) < page_size:
-                return False
-            offset += page_size
+        return {
+            **deepcopy(station),
+            "host_id": str(host.get("id", "")),
+            "instructions": str(host.get("instructions", "")),
+            "tts_engine": str(host.get("tts_engine", "")),
+            "language": str(host.get("language", "")),
+            "options": deepcopy(host.get("options", {})),
+            "sections": sections,
+            "section_order": deepcopy(host.get("section_order", [])),
+            "merge_section_id": str(host.get("merge_section_id", "")),
+        }
 
     async def _fetch_source_tracks(
         self, station: dict[str, Any]
@@ -376,8 +139,12 @@ class AIRadioRuntimeMixin:
             raise MusicAssistantError("Station is missing source_playlist_id")
 
         playlist = await self.mass.music.playlists.get(playlist_id, provider)
+        # the run plays as the user who started it, so its source must be one they may play
+        self.mass.music.check_item_playable_for_user(playlist, get_current_user())
         playlist_name = playlist.name
-        tracks = [track async for track in self.mass.music.playlists.tracks(playlist_id, provider)]
+        tracks = [
+            track async for track in self.mass.music.playlists.iter_tracks(playlist_id, provider)
+        ]
         normalized: list[dict[str, Any]] = []
         for track in tracks:
             artist = ""
@@ -422,60 +189,11 @@ class AIRadioRuntimeMixin:
             return create_uri(MediaType.TRACK, mapping.provider_instance, mapping.item_id)
         return ""
 
-    def _apply_source_shuffle(
-        self, tracks: list[dict[str, Any]], station: dict[str, Any]
-    ) -> list[dict[str, Any]]:
-        """Return the source tracks in random order when the station asks for it."""
-        if not station.get("shuffle_source_tracks", True) or not tracks:
-            return tracks
-        indices = list(range(len(tracks)))
-        random.Random().shuffle(indices)
-        result: list[dict[str, Any]] = []
-        for new_index, old_index in enumerate(indices):
-            updated = deepcopy(tracks[old_index])
-            updated["index"] = new_index
-            updated["source_index"] = old_index
-            result.append(updated)
-        self.logger.info("Shuffled %d source tracks", len(result))
-        return result
-
-    def _apply_track_duration_limit(
-        self, tracks: list[dict[str, Any]], station: dict[str, Any]
-    ) -> list[dict[str, Any]]:
-        """Truncate the given tracks to the configured playtime cap, preserving their order."""
-        max_duration = float(station.get("max_duration_minutes", 0) or 0)
-        if max_duration <= 0 or not tracks:
-            return tracks
-        chosen: list[int] = []
-        total_minutes = 0.0
-        for index, track in enumerate(tracks):
-            duration = track.get("duration")
-            seconds = (
-                float(duration) if isinstance(duration, (int, float)) and duration > 0 else 210.0
-            )
-            chosen.append(index)
-            total_minutes += seconds / 60.0
-            if total_minutes > max_duration:
-                break
-        result: list[dict[str, Any]] = []
-        for new_index, old_index in enumerate(chosen):
-            updated = deepcopy(tracks[old_index])
-            updated["index"] = new_index
-            updated["source_index"] = old_index
-            result.append(updated)
-        self.logger.info(
-            "Applied source playtime cap: %.1f min requested, %d -> %d tracks selected",
-            max_duration,
-            len(tracks),
-            len(result),
-        )
-        return result
-
-    def _plan_sections(  # noqa: PLR0915
+    def _plan_sections(  # noqa: C901, PLR0912, PLR0915
         self,
         session_id: str,
         tracks: list[dict[str, Any]],
-        station: dict[str, Any],
+        program: dict[str, Any],
         track_index_offset: int,
         minute_offset: float,
         history_state: dict[str, list[tuple[int, float]]],
@@ -483,8 +201,8 @@ class AIRadioRuntimeMixin:
         runtime_tokens: dict[str, str],
     ) -> tuple[list[PlannedSection], dict[str, list[tuple[int, float]]]]:
         """Evaluate section rules and produce planning entries."""
-        sections = station.get("sections", [])
-        section_order = station.get("section_order", [])
+        sections = program.get("sections", [])
+        section_order = program.get("section_order", [])
         if not isinstance(sections, list) or not sections:
             raise MusicAssistantError("Station has no sections configured")
         if not isinstance(section_order, list) or not section_order:
@@ -498,15 +216,15 @@ class AIRadioRuntimeMixin:
         slots = build_slots(tracks)
         history = {section_id: list(events) for section_id, events in history_state.items()}
         selected: list[tuple[str, Slot, dict[str, str]]] = []
-        rng = random.Random()
+
+        def slot_event(slot: Slot) -> tuple[int, float]:
+            song_local = slot.next_index if slot.next_index is not None else len(tracks)
+            return track_index_offset + song_local, minute_offset + slot.minute_mark
 
         def register_event(section_id: str, slot: Slot) -> None:
             if is_empty_section(section_id):
                 return
-            song_local = slot.next_index if slot.next_index is not None else len(tracks)
-            song_global = track_index_offset + song_local
-            minute_global = minute_offset + slot.minute_mark
-            history.setdefault(section_id, []).append((song_global, minute_global))
+            history.setdefault(section_id, []).append(slot_event(slot))
 
         for slot in slots:
             if allowed_slot_when and slot.when not in allowed_slot_when:
@@ -516,8 +234,15 @@ class AIRadioRuntimeMixin:
             ]
             if not matching_rules:
                 continue
+            # seeded by the slot's track, so a repeated run rolls the same outcome for the slot;
+            # a None seed (no track id) draws from the system
+            anchor_index = slot.next_index if slot.next_index is not None else slot.prev_index
+            anchor_id = (
+                str(tracks[anchor_index].get("item_id") or "") if anchor_index is not None else ""
+            )
+            rng = random.Random(f"{slot.when}:{anchor_id}" if anchor_id else None)  # noqa: S311
             static, deferred = self._resolve_placeholders(
-                station=station,
+                program=program,
                 tracks=tracks,
                 slot=slot,
                 runtime_tokens=runtime_tokens,
@@ -579,7 +304,7 @@ class AIRadioRuntimeMixin:
                         selected.append((section_id, slot, static))
                         register_event(section_id, slot)
 
-        merge_section_id = str(station.get("merge_section_id", "")).strip()
+        merge_section_id = str(program.get("merge_section_id", "")).strip()
         meta_section = section_by_id.get(merge_section_id) if merge_section_id else None
         grouped: dict[str, list[tuple[str, Slot, dict[str, str]]]] = defaultdict(list)
         for item in selected:
@@ -587,6 +312,7 @@ class AIRadioRuntimeMixin:
             key = f"{slot.when}:{slot.at_index}"
             grouped[key].append((section_id, slot, placeholders))
 
+        weather_guarded_ids = self._weather_guarded_section_ids(program)
         planned: list[PlannedSection] = []
         order_index = 0
         processed_keys: set[str] = set()
@@ -607,6 +333,7 @@ class AIRadioRuntimeMixin:
                     order=order_index,
                     section_by_id=section_by_id,
                     session_id=session_id,
+                    weather_guarded_ids=weather_guarded_ids,
                 )
                 planned.append(merged)
                 order_index += 1
@@ -619,6 +346,7 @@ class AIRadioRuntimeMixin:
             if str(section.get("type", "ai_text")).strip().lower() != "ai_text":
                 continue
             prompt = self._apply_placeholders(str(section.get("prompt", "")), placeholders)
+            weather_required = section_id in weather_guarded_ids
             max_chars = int((section.get("constraints") or {}).get("max_chars", 0) or 0)
             if max_chars > 0:
                 prompt += (
@@ -636,6 +364,9 @@ class AIRadioRuntimeMixin:
                     prompt=prompt,
                     max_chars=max_chars,
                     web_search_mode=self._resolve_web_search_mode(section, section_id),
+                    weather_required=weather_required,
+                    allow_post=bool(section.get("allow_post", False)),
+                    section_ids=[section_id],
                 )
             )
             order_index += 1
@@ -683,6 +414,7 @@ class AIRadioRuntimeMixin:
         order: int,
         section_by_id: dict[str, dict[str, Any]],
         session_id: str,
+        weather_guarded_ids: set[str],
     ) -> PlannedSection:
         """Build a merged ai_meta section for one slot."""
         section_ids = [item[0] for item in grouped_items]
@@ -691,6 +423,14 @@ class AIRadioRuntimeMixin:
         total_max_chars = 0
         max_web_mode = "disabled"
         merged_names: list[str] = []
+        # a weather+news merge must still air the news half, so only all-guarded merges require it
+        all_weather_required = all(section_id in weather_guarded_ids for section_id in section_ids)
+        # a merged break is one recording whose order is the AI's to choose, so any of its
+        # sections may end up over the record: it carries over only when all of them allow it
+        all_allow_post = all(
+            bool(section_by_id.get(section_id, {}).get("allow_post", False))
+            for section_id in section_ids
+        )
         for index, section_id in enumerate(section_ids, start=1):
             section = section_by_id.get(section_id, {})
             section_name = self._resolve_section_name(section, section_id)
@@ -730,45 +470,16 @@ class AIRadioRuntimeMixin:
             prompt=meta_prompt,
             max_chars=total_max_chars,
             web_search_mode=max_web_mode,
+            weather_required=all_weather_required,
+            allow_post=all_allow_post,
+            section_ids=section_ids,
         )
-
-    def _compose_queue_items(
-        self,
-        queue_id: str,
-        session: SessionState,
-        station: dict[str, Any],
-        tracks: list[dict[str, Any]],
-        sections: list[PlannedSection],
-    ) -> list[QueueItem]:
-        """
-        Build the queue items for a whole show.
-
-        Clips carry their render state in ``extra_attributes`` from the moment they are built, so
-        a clip is renderable as soon as the queue holds it.
-
-        :param queue_id: The queue the items are built for.
-        :param session: The session that owns the show.
-        :param station: The station profile being played.
-        :param tracks: The normalized source tracks, in play order.
-        :param sections: The planned sections to interleave between them.
-        """
-        sections_by_index: dict[int, list[PlannedSection]] = defaultdict(list)
-        for item in sections:
-            sections_by_index[item.insert_at_index].append(item)
-        station_id = str(station.get("id") or "")
-        items: list[QueueItem] = []
-        for index in range(len(tracks) + 1):
-            for section in sorted(sections_by_index.get(index, []), key=lambda item: item.order):
-                items.append(self._section_to_clip_item(queue_id, session, station_id, section))
-            if index < len(tracks) and (media_item := tracks[index].get("media_item")) is not None:
-                items.append(build_queue_item(queue_id, media_item))
-        return items
 
     def _section_to_clip_item(
         self,
         queue_id: str,
-        session: SessionState,
-        station_id: str,
+        session_id: str,
+        program: dict[str, Any],
         section: PlannedSection,
     ) -> QueueItem:
         """Build the queue item for a not-yet-rendered clip."""
@@ -794,15 +505,21 @@ class AIRadioRuntimeMixin:
                 )
             ]
         )
-        queue_item = build_queue_item(queue_id, clip)
+        # a sound effect is never recorded as played, so it plays for nobody
+        queue_item = build_queue_item(queue_id, clip, userid=None)
         # the section name already travels as the item's own name, so it is not duplicated here
         queue_item.extra_attributes.update(
             {
-                ATTR_SESSION_ID: session.session_id,
-                ATTR_STATION_ID: station_id,
+                ATTR_SESSION_ID: session_id,
+                ATTR_STATION_ID: str(program.get("id") or ""),
+                ATTR_HOST_ID: str(program.get("host_id") or ""),
                 ATTR_PROMPT: section.prompt,
                 ATTR_MAX_CHARS: section.max_chars,
                 ATTR_WEB_SEARCH_MODE: section.web_search_mode,
+                ATTR_WEATHER_REQUIRED: section.weather_required,
+                ATTR_ALLOW_POST: section.allow_post,
+                ATTR_SECTION_IDS: json_dumps(section.section_ids),
+                ATTR_SLOT_WHEN: section.when,
             }
         )
         return queue_item
@@ -812,16 +529,31 @@ class AIRadioRuntimeMixin:
         """Return the explicit AI Radio playlist cover image path."""
         return str(Path(__file__).with_name("air.png"))
 
-    async def _prepare_runtime_tokens(self, station: dict[str, Any]) -> dict[str, str]:
+    async def _prepare_runtime_tokens(self, program: dict[str, Any]) -> dict[str, str]:
         """Prepare runtime tokens (including weather placeholders) for one run."""
+        if not self._program_uses_weather_placeholders(program):
+            return {}
+        return await self._prepare_weather_tokens()
+
+    async def _prepare_weather_tokens(self) -> dict[str, str]:
+        """Return the weather placeholder tokens, fetching them at most once per cache window."""
+        cached = self._weather_tokens_cache
+        if cached is not None and (time.monotonic() - cached[0]) < WEATHER_TOKENS_CACHE_SECONDS:
+            return dict(cached[1])
+        tokens = await self._fetch_weather_tokens()
+        # failed and disabled lookups are cached too, so a broken forecast source cannot
+        # put its timeout in front of every replan pass
+        self._weather_tokens_cache = (time.monotonic(), tokens)
+        return dict(tokens)
+
+    async def _fetch_weather_tokens(self) -> dict[str, str]:
+        """Fetch and format weather placeholder tokens from the configured provider."""
         runtime_tokens: dict[str, str] = {}
 
-        if not self._station_uses_weather_placeholders(station):
-            return runtime_tokens
-
-        general = cast("dict[str, Any]", station.get("general", {}))
         weather_provider = (
-            str(general.get("weather_provider") or DEFAULT_WEATHER_PROVIDER).strip().lower()
+            str(self.config.get_value(CONF_WEATHER_PROVIDER) or DEFAULT_WEATHER_PROVIDER)
+            .strip()
+            .lower()
         )
         if weather_provider in {"", "none", "disabled", "off"}:
             return runtime_tokens
@@ -840,17 +572,16 @@ class AIRadioRuntimeMixin:
             )
             return runtime_tokens
 
-        timeout_seconds = max(
-            5,
-            coerce_int(general.get("weather_timeout_seconds"), DEFAULT_WEATHER_TIMEOUT_SECONDS),
-        )
+        configured_timeout = self.config.get_value(CONF_WEATHER_TIMEOUT)
+        timeout_seconds = max(5, coerce_int(configured_timeout, DEFAULT_WEATHER_TIMEOUT_SECONDS))
         try:
             weather_hourly, weather_daily = await self._fetch_open_meteo_weather(
                 city=city,
                 country=country,
                 timeout_seconds=timeout_seconds,
             )
-        except Exception as err:
+        except (MusicAssistantError, ClientError, TimeoutError, ValueError) as err:
+            # a failed request, a timeout or an unreadable answer: weather is optional
             self.logger.warning(
                 "Weather lookup failed for '%s, %s': %s",
                 city,
@@ -865,15 +596,14 @@ class AIRadioRuntimeMixin:
             runtime_tokens["<weather_daily>"] = weather_daily
         return runtime_tokens
 
-    def _station_uses_weather_placeholders(self, station: dict[str, Any]) -> bool:
-        """Return whether the station references weather placeholders."""
-        weather_tokens = ("<weather_hourly>", "<weather_daily>")
-        for section in station.get("sections", []):
+    def _program_uses_weather_placeholders(self, program: dict[str, Any]) -> bool:
+        """Return whether the program references weather placeholders."""
+        for section in program.get("sections", []):
             prompt = str(section.get("prompt", ""))
-            if any(token in prompt for token in weather_tokens):
+            if any(token in prompt for token in WEATHER_PLACEHOLDER_TOKENS):
                 return True
 
-        for rule in station.get("section_order", []):
+        for rule in program.get("section_order", []):
             flow = rule.get("flow", [])
             for item in flow:
                 optional = item.get("OPTIONAL")
@@ -881,9 +611,25 @@ class AIRadioRuntimeMixin:
                     continue
                 guards = optional.get("guards", {})
                 required = guards.get("require_placeholders_present", [])
-                if any(str(token) in weather_tokens for token in required):
+                if any(str(token) in WEATHER_PLACEHOLDER_TOKENS for token in required):
                     return True
         return False
+
+    def _weather_guarded_section_ids(self, program: dict[str, Any]) -> set[str]:
+        """Return OPTIONAL section ids whose guards require a weather placeholder."""
+        guarded: set[str] = set()
+        for rule in program.get("section_order", []):
+            flow = rule.get("flow", [])
+            for item in flow:
+                optional = item.get("OPTIONAL")
+                if not optional:
+                    continue
+                section_id = str(optional.get("section", "")).strip()
+                guards = optional.get("guards", {})
+                required = guards.get("require_placeholders_present", [])
+                if section_id and any(str(t) in WEATHER_PLACEHOLDER_TOKENS for t in required):
+                    guarded.add(section_id)
+        return guarded
 
     def _extract_location(self) -> tuple[str, str]:
         """Extract weather location (city/country) from the provider config."""
@@ -911,6 +657,7 @@ class AIRadioRuntimeMixin:
         timeout_seconds: int,
     ) -> tuple[str, str]:
         """Fetch weather strings from Open-Meteo for weather placeholders."""
+        use_fahrenheit = country.upper() in FAHRENHEIT_COUNTRY_CODES
         geocode_params: dict[str, str | int] = {
             "name": city,
             "count": 10,
@@ -919,7 +666,7 @@ class AIRadioRuntimeMixin:
         }
         country_code = country.upper() if len(country) == 2 and country.isalpha() else ""
         if country_code:
-            geocode_params["country"] = country_code
+            geocode_params["countryCode"] = country_code
         geocode = await self._open_meteo_get_json(
             "https://geocoding-api.open-meteo.com/v1/search",
             geocode_params,
@@ -929,7 +676,7 @@ class AIRadioRuntimeMixin:
         if not isinstance(results, list) or not results:
             raise MusicAssistantError(f"No geocoding result for {city}, {country}")
 
-        selected = results[0]
+        selected: dict[str, Any] | None = None
         country_lc = country.lower()
         for candidate in results:
             if not isinstance(candidate, dict):
@@ -942,6 +689,15 @@ class AIRadioRuntimeMixin:
             if country_code and candidate_country_code == country_code:
                 selected = candidate
                 break
+
+        if selected is None:
+            if country:
+                # a same-named city in another country is worse than no forecast at all
+                raise MusicAssistantError(
+                    f"No geocoding result for {city} matched configured country {country}"
+                )
+            first = results[0]
+            selected = first if isinstance(first, dict) else None
 
         if not isinstance(selected, dict):
             raise MusicAssistantError(f"No valid geocoding result for {city}, {country}")
@@ -961,23 +717,25 @@ class AIRadioRuntimeMixin:
                 f"Geocoding result for {city}, {country} has invalid coordinates"
             ) from err
         timezone_name = str(selected.get("timezone") or "UTC")
+        forecast_params: dict[str, str | int | float] = {
+            "latitude": lat,
+            "longitude": lon,
+            "current": "temperature_2m,apparent_temperature,weather_code",
+            "hourly": "temperature_2m,precipitation_probability,weather_code",
+            "daily": (
+                "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"
+            ),
+            "forecast_days": 3,
+            "timezone": timezone_name,
+        }
+        if use_fahrenheit:
+            forecast_params["temperature_unit"] = "fahrenheit"
         forecast = await self._open_meteo_get_json(
             "https://api.open-meteo.com/v1/forecast",
-            {
-                "latitude": lat,
-                "longitude": lon,
-                "current": "temperature_2m,apparent_temperature,weather_code",
-                "hourly": "temperature_2m,precipitation_probability,weather_code",
-                "daily": (
-                    "temperature_2m_max,temperature_2m_min,"
-                    "precipitation_probability_max,weather_code"
-                ),
-                "forecast_days": 3,
-                "timezone": timezone_name,
-            },
+            forecast_params,
             timeout_seconds,
         )
-        return self._format_weather_strings(forecast)
+        return self._format_weather_strings(forecast, unit_suffix="F" if use_fahrenheit else "C")
 
     async def _open_meteo_get_json(
         self,
@@ -1002,7 +760,9 @@ class AIRadioRuntimeMixin:
             raise MusicAssistantError("Open-Meteo response is not a JSON object")
         return data
 
-    def _format_weather_strings(self, payload: dict[str, Any]) -> tuple[str, str]:
+    def _format_weather_strings(
+        self, payload: dict[str, Any], unit_suffix: str = "C"
+    ) -> tuple[str, str]:
         """Format Open-Meteo payload into weather placeholder strings."""
         hourly = payload.get("hourly", {})
         daily = payload.get("daily", {})
@@ -1026,22 +786,27 @@ class AIRadioRuntimeMixin:
 
         current_time = str(current.get("time") or "").strip()
         start_index = 0
-        if current_time and current_time in hourly_times:
-            start_index = int(hourly_times.index(current_time))
+        if current_time:
+            # current.time sits on a 15-minute grid while hourly.time is on whole hours;
+            # the summary starts at the first hour that is not in the past
+            for index, hour_time in enumerate(hourly_times):
+                if str(hour_time) >= current_time:
+                    start_index = index
+                    break
 
         max_items = min(len(hourly_times), len(hourly_temp), len(hourly_prec))
         hourly_parts: list[str] = []
         for index in range(start_index, min(start_index + 6, max_items)):
             ts = str(hourly_times[index]).replace("T", " ")
             hourly_parts.append(
-                f"{ts}: {self._format_number(hourly_temp[index])}C, "
+                f"{ts}: {self._format_number(hourly_temp[index])}{unit_suffix}, "
                 f"rain {self._format_number(hourly_prec[index])}%"
             )
         current_text = ""
         if current:
             current_text = (
-                f"now {self._format_number(current.get('temperature_2m'))}C "
-                f"(feels {self._format_number(current.get('apparent_temperature'))}C)"
+                f"now {self._format_number(current.get('temperature_2m'))}{unit_suffix} "
+                f"(feels {self._format_number(current.get('apparent_temperature'))}{unit_suffix})"
             )
         weather_hourly = "; ".join(([current_text] if current_text else []) + hourly_parts)
 
@@ -1061,8 +826,8 @@ class AIRadioRuntimeMixin:
         for index in range(min(len(daily_times), len(max_t), len(min_t), len(max_prec))):
             daily_parts.append(
                 f"{daily_times[index]}: "
-                f"{self._format_number(min_t[index])}-{self._format_number(max_t[index])}C, "
-                f"rain {self._format_number(max_prec[index])}%"
+                f"{self._format_number(min_t[index])}-{self._format_number(max_t[index])}"
+                f"{unit_suffix}, rain {self._format_number(max_prec[index])}%"
             )
         weather_daily = "; ".join(daily_parts)
         return weather_hourly, weather_daily
@@ -1070,16 +835,15 @@ class AIRadioRuntimeMixin:
     def _format_number(self, value: Any) -> str:
         """Format weather numeric values compactly for prompts."""
         try:
-            numeric = float(value)
-        except Exception:
+            # the host reads these out loud, where a decimal place only clutters the line
+            numeric = round(float(value))
+        except TypeError, ValueError, OverflowError:
             return str(value)
-        if numeric.is_integer():
-            return str(int(numeric))
-        return f"{numeric:.1f}"
+        return str(numeric)
 
     def _resolve_placeholders(
         self,
-        station: dict[str, Any],
+        program: dict[str, Any],
         tracks: list[dict[str, Any]],
         slot: Slot,
         runtime_tokens: dict[str, str],
@@ -1087,7 +851,7 @@ class AIRadioRuntimeMixin:
         """
         Resolve placeholders for one slot, split by when they are substituted.
 
-        :param station: The station profile being planned.
+        :param program: The station+host program being planned.
         :param tracks: The track list the slot indexes into.
         :param slot: The insertion slot being filled.
         :param runtime_tokens: Weather tokens fetched for this run.
@@ -1104,7 +868,7 @@ class AIRadioRuntimeMixin:
             "<very_next_songinfo>": track_songinfo(very_next_track),
         }
         deferred = dict.fromkeys(DEFERRED_PLACEHOLDERS, "")
-        deferred["<timestamp>"] = self._configured_now().strftime("%Y-%m-%d %H:%M %Z")
+        deferred["<timestamp>"] = format_ai_radio_timestamp(self._configured_now())
         for key, value in runtime_tokens.items():
             if str(key) in DEFERRED_PLACEHOLDERS:
                 deferred[str(key)] = str(value)
@@ -1134,10 +898,11 @@ class AIRadioRuntimeMixin:
             )
         return mode
 
-    async def _generate_text(self, station: dict[str, Any], prompt: str, web_mode: str) -> str:
+    async def _generate_text(
+        self, instructions: str, prompt: str, web_mode: str, language: str | None = None
+    ) -> str:
         """Generate one section text using the configured AI engine."""
-        general = cast("dict[str, Any]", station.get("general", {}))
-        instructions = str(general.get("instructions") or DEFAULT_LLM_INSTRUCTIONS).strip()
+        instructions = instructions.strip() or DEFAULT_LLM_INSTRUCTIONS
         query_parts: list[str] = []
         if instructions:
             query_parts.append(f"Program instructions:\n{instructions}")
@@ -1145,7 +910,7 @@ class AIRadioRuntimeMixin:
         # stated as a default so a station can still ask for another language in its instructions
         query_parts.append(
             "Unless the program instructions ask for another language, write the output "
-            f"in the language matching the locale '{self.mass.metadata.locale}'."
+            f"in the language matching the locale '{language or self.mass.metadata.locale}'."
         )
         if web_mode == "force":
             query_parts.append(
@@ -1166,8 +931,9 @@ class AIRadioRuntimeMixin:
             web_mode,
             len(query),
         )
+        query_timeout = asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS)
         try:
-            async with asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS) as query_timeout:
+            async with query_timeout:
                 response = await engine.provider.ai_query(query, engine_id=engine.id)
         except Exception as err:
             # expired() tells our own cap apart from a timeout raised inside the engine
@@ -1199,31 +965,27 @@ class AIRadioRuntimeMixin:
 
     async def _get_ai_engine(self) -> AIEngine:
         """Return the engine used for AI_QUERY tasks, honouring the configured selection."""
-        selected = cast("str | None", self.get_setup_value(CONF_AI_ENGINE))
-        if engine := await resolve_ai_engine(self.mass, selected):
+        if engine := await resolve_ai_engine_setting(
+            self.mass, self.get_setup_value(CONF_AI_ENGINE)
+        ):
             return engine
         raise MusicAssistantError(
             "No AI engine available. Set up a plugin that provides AI (for example Home "
             "Assistant with an ai_task entity) and select it in the AI Radio settings."
         )
 
-    async def _stop_session_queue(self, session: SessionState) -> None:
-        """Stop playback of the queue a run was playing on."""
-        queue_id = session.queue_id
-        if queue_id is None:
-            return
-        queue = self.mass.player_queues.get(queue_id)
-        if queue is None or getattr(queue, "state", None) == PlaybackState.IDLE:
-            return
-        try:
-            await self.mass.player_queues.stop(queue_id)
-        except MusicAssistantError as err:
-            self.logger.debug("Could not stop queue %s: %s", queue_id, err)
-
-    async def _get_tts_engine(self) -> TTSEngine:
-        """Return the engine used for TTS tasks, honouring the configured selection."""
-        selected = cast("str | None", self.get_setup_value(CONF_TTS_ENGINE))
-        if engine := await resolve_tts_engine(self.mass, selected):
+    async def _get_tts_engine(self, engine_uid: str | None = None) -> TTSEngine:
+        """Return the engine used for TTS tasks, preferring a host-specific engine_uid."""
+        if engine_uid:
+            if engine := await resolve_tts_engine(self.mass, engine_uid):
+                return engine
+            self.logger.warning(
+                "Host TTS engine %s is unavailable, falling back to the provider default",
+                engine_uid,
+            )
+        if engine := await resolve_tts_engine_setting(
+            self.mass, self.get_setup_value(CONF_TTS_ENGINE)
+        ):
             return engine
         raise MusicAssistantError(
             "No text-to-speech engine available. Set up a plugin that provides text-to-speech "
