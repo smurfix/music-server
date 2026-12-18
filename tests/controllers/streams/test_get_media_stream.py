@@ -43,6 +43,7 @@ from music_assistant.controllers.streams.inband_titles import (
     apply_heard_inband_title,
     record_inband_title,
 )
+from music_assistant.controllers.streams.muted_titles import set_title_muted
 from music_assistant.controllers.streams.source_length import (
     apply_measured_duration,
     delivered_media_covers_item,
@@ -2505,3 +2506,34 @@ async def test_full_radio_station_error_from_ffmpeg_feeder_remains_typed(
                 _make_pcm_format(),
             )
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("patch_ffmpeg")
+async def test_get_media_stream_silences_a_muted_station_title() -> None:
+    """While the station sends a muted title the PCM is silence, of the same length."""
+    audio = _make_audio_controller()
+    streamdetails = _make_streamdetails(
+        audio_format=AudioFormat(content_type=ContentType.MP3, codec_type=ContentType.MP3)
+    )
+    set_title_muted(streamdetails, True)
+
+    chunks = [chunk async for chunk in audio.get_media_stream(streamdetails, _make_pcm_format())]
+
+    assert chunks == [bytes(512)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("patch_ffmpeg")
+async def test_get_media_stream_passes_audio_of_an_unmuted_station() -> None:
+    """Audio passes as it is once the station sends a title that is not muted."""
+    audio = _make_audio_controller()
+    streamdetails = _make_streamdetails(
+        audio_format=AudioFormat(content_type=ContentType.MP3, codec_type=ContentType.MP3)
+    )
+    set_title_muted(streamdetails, True)
+    set_title_muted(streamdetails, False)
+
+    chunks = [chunk async for chunk in audio.get_media_stream(streamdetails, _make_pcm_format())]
+
+    assert chunks == [b"\x00\x01" * 256]

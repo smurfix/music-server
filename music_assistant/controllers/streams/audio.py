@@ -137,6 +137,11 @@ from music_assistant.controllers.streams.item_gain import (
     ItemGains,
     corrected_gain,
 )
+from music_assistant.controllers.streams.muted_titles import (
+    STREAMDETAILS_MUTED_TITLES_STATION_KEY,
+    is_title_muted,
+    set_title_muted,
+)
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
 from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
@@ -4228,6 +4233,7 @@ class StreamsAudio:
         if streamdetails.media_type == MediaType.RADIO:
             # radio stations hand over their audio at playback pace
             streamdetails.is_realtime = True
+            await self._set_muted_titles_station(streamdetails, queue_item.media_item)
 
         # set queue_id on the streamdetails so we know what is being streamed
         streamdetails.queue_id = queue_item.queue_id
@@ -4861,6 +4867,10 @@ class StreamsAudio:
                         mass.loop.time() - stream_start,
                         ffmpeg_proc.input_format.codec_type,
                     )
+                if is_title_muted(streamdetails):
+                    # the station sends a title the user muted for it: silence, in a
+                    # signed PCM format, is all zero bytes
+                    chunk = bytes(len(chunk))
                 yield chunk
                 bytes_sent += len(chunk)
 
@@ -5347,6 +5357,33 @@ class StreamsAudio:
         if voice_over:
             return crossfade_mode, window + VOICE_OVER_RAMP
         return crossfade_mode, window
+
+    async def _set_muted_titles_station(
+        self, streamdetails: StreamDetails, media_item: PlayableMediaItemType | None
+    ) -> None:
+        """
+        Tell the stream of a radio station where the titles muted for it are stored.
+
+        The stream starts unmuted; the next title the station sends decides.
+
+        :param streamdetails: The stream details of the radio stream.
+        :param media_item: The station as the queue holds it.
+        """
+        if streamdetails.data is None:
+            streamdetails.data = {}
+        set_title_muted(streamdetails, False)
+        item_id, provider = (
+            (media_item.item_id, media_item.provider)
+            if media_item is not None and media_item.media_type == MediaType.RADIO
+            else (streamdetails.item_id, streamdetails.provider)
+        )
+        try:
+            key = await self.mass.music.radio.muted_titles_key(item_id, provider)
+        except MusicAssistantError as err:
+            self.logger.debug("No muted titles for %s: %s", streamdetails.uri, err)
+            streamdetails.data.pop(STREAMDETAILS_MUTED_TITLES_STATION_KEY, None)
+            return
+        streamdetails.data[STREAMDETAILS_MUTED_TITLES_STATION_KEY] = key
 
     async def _resolve_media_stream_source(
         self,

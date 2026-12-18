@@ -77,6 +77,7 @@ def _mass() -> MagicMock:
     mass = MagicMock()
     mass.cache.get = AsyncMock(return_value=None)
     mass.cache.set = AsyncMock()
+    mass.music.radio.muted_titles_key = AsyncMock(return_value="library://radio/1")
     return mass
 
 
