@@ -45,6 +45,7 @@ from music_assistant.controllers.streams.constants import (
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.inband_titles import record_inband_title
 from music_assistant.controllers.streams.muted_titles import (
+    is_empty_title_pattern,
     set_title_muted,
     station_key,
     title_matches,
@@ -750,24 +751,26 @@ class RadioStreams:
         """
         Silence the stream while the station sends a title the user muted for it.
 
-        A title that is empty leaves the state as it is, so a station that clears its
-        title between items does not end the silence early.
+        An empty title leaves the state as it is, so a station that clears its title
+        between items does not end the silence early; unless the user muted the empty
+        title itself (``""``), which then silences the station.
 
         :param streamdetails: StreamDetails of the radio stream the title was read from.
         :param titles: The title as the station sent it, and the forms derived from it.
         """
-        if not any(title and title.strip() for title in titles):
-            return
         if (key := station_key(streamdetails)) is None:
             return
         patterns = self.mass.music.radio.get_muted_titles_by_key(key)
-        muted = bool(patterns) and title_matches(patterns, *titles)
+        shown = next((title for title in titles if title and title.strip()), "")
+        if not shown and not any(is_empty_title_pattern(pattern) for pattern in patterns):
+            return
+        muted = title_matches(patterns, *titles)
         if set_title_muted(streamdetails, muted):
             self.logger.info(
                 "%s %s for stream title %r",
                 "Muting" if muted else "Unmuting",
                 streamdetails.uri,
-                next(title for title in titles if title and title.strip()),
+                shown,
             )
 
     def _parse_icy_metadata(self, meta_data: bytes, streamdetails: StreamDetails) -> None:

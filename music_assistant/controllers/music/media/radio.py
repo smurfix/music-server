@@ -201,7 +201,8 @@ class RadioController(MediaControllerBase[Radio]):
         Set the stream titles that silence a radio station while it sends them.
 
         A title matches the whole stream title, ignoring case; it may use the shell
-        wildcards ``*``, ``?`` and ``[...]``. The station is silent from the moment it
+        wildcards ``*``, ``?`` and ``[...]``; ``""`` (or ``''``) matches the empty title,
+        which otherwise changes nothing. The station is silent from the moment it
         sends a matching title until it sends one that does not match. A change applies
         to a stream that plays from the next title the station sends.
 

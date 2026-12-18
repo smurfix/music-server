@@ -32,6 +32,11 @@ STATION = "library://radio/1"
         ([""], "Unknown", False),
         ([], "Unknown", False),
         (["Unknown"], "", False),
+        (['""'], "", True),
+        (["''"], "  ", True),
+        (['""'], "Unknown", False),
+        (["*"], "", False),
+        (['""'], '""', False),
     ],
 )
 def test_title_matches(patterns: list[str], title: str, expected: bool) -> None:
@@ -42,6 +47,7 @@ def test_title_matches(patterns: list[str], title: str, expected: bool) -> None:
 def test_normalize_patterns() -> None:
     """Stored patterns are stripped, without empty ones and case-insensitive duplicates."""
     assert normalize_patterns([" Unknown ", "", "unknown", "News", "  "]) == ["Unknown", "News"]
+    assert normalize_patterns(["''", ' "" ']) == ['""']
 
 
 def _radio(patterns: list[str]) -> tuple[RadioStreams, StreamDetails]:
@@ -123,3 +129,33 @@ def test_muted_title_matches_the_title_as_sent() -> None:
     _icy(radio, sd, "Advert: Buy Stuff")
 
     assert is_title_muted(sd)
+
+
+def test_empty_icy_title_mutes_when_listed() -> None:
+    """With the empty title listed, StreamTitle='' mutes until a title arrives."""
+    radio, sd = _radio(['""'])
+
+    _icy(radio, sd, "Daft Punk - One More Time")
+    assert not is_title_muted(sd)
+    _icy(radio, sd, "")
+    assert is_title_muted(sd)
+    _icy(radio, sd, "Queen - Bohemian Rhapsody")
+    assert not is_title_muted(sd)
+
+
+def test_listed_empty_title_keeps_the_silence_of_a_muted_title() -> None:
+    """With the empty title listed too, an empty title after a muted one stays silent."""
+    radio, sd = _radio(["Unknown", '""'])
+
+    _icy(radio, sd, "Unknown")
+    _icy(radio, sd, "")
+    assert is_title_muted(sd)
+
+
+def test_icy_block_without_stream_title_is_no_empty_title() -> None:
+    """A metadata block that carries no StreamTitle field is not an empty title."""
+    radio, sd = _radio(['""'])
+
+    radio._parse_icy_metadata(b"StreamUrl='http://example.invalid/';", sd)
+
+    assert not is_title_muted(sd)
