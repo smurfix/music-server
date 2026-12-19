@@ -117,7 +117,7 @@ zip-safe = false
 music_assistant = ["py.typed", "helpers/app_secrets.json"]
 
 [tool.setuptools_scm]
-version_scheme = "post-release"
+version_scheme = "no-guess-dev"
 local_scheme = "dirty-tag"
 
 [tool.ruff]
