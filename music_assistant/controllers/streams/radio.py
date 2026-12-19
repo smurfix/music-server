@@ -44,6 +44,12 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.inband_titles import record_inband_title
+from music_assistant.controllers.streams.muted_titles import (
+    is_empty_title_pattern,
+    set_title_muted,
+    station_key,
+    title_matches,
+)
 from music_assistant.helpers import ssl as ssl_util
 from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.audio import HTTP_HEADERS, HTTP_HEADERS_ICY, parse_extinf_metadata
@@ -569,6 +575,7 @@ class RadioStreams:
 
         stream_title = f"{artist} - {title}" if artist and title else title or artist
         cleaned_title = clean_stream_title(stream_title)
+        self._apply_muted_titles(streamdetails, stream_title, cleaned_title, title)
         if not cleaned_title:
             return
         if self._record_inband_stream_title(streamdetails, cleaned_title):
@@ -740,6 +747,32 @@ class RadioStreams:
             )
         return True
 
+    def _apply_muted_titles(self, streamdetails: StreamDetails, *titles: str | None) -> None:
+        """
+        Silence the stream while the station sends a title the user muted for it.
+
+        An empty title leaves the state as it is, so a station that clears its title
+        between items does not end the silence early; unless the user muted the empty
+        title itself (``""``), which then silences the station.
+
+        :param streamdetails: StreamDetails of the radio stream the title was read from.
+        :param titles: The title as the station sent it, and the forms derived from it.
+        """
+        if (key := station_key(streamdetails)) is None:
+            return
+        patterns = self.mass.music.radio.get_muted_titles_by_key(key)
+        shown = next((title for title in titles if title and title.strip()), "")
+        if not shown and not any(is_empty_title_pattern(pattern) for pattern in patterns):
+            return
+        muted = title_matches(patterns, *titles)
+        if set_title_muted(streamdetails, muted):
+            self.logger.info(
+                "%s %s for stream title %r",
+                "Muting" if muted else "Unmuting",
+                streamdetails.uri,
+                shown,
+            )
+
     def _parse_icy_metadata(self, meta_data: bytes, streamdetails: StreamDetails) -> None:
         """
         Parse ICY metadata and update streamdetails.
@@ -774,6 +807,7 @@ class RadioStreams:
         stream_title = html.unescape(stream_title)
 
         cleaned_stream_title = clean_stream_title(stream_title)
+        self._apply_muted_titles(streamdetails, stream_title, cleaned_stream_title)
 
         if not cleaned_stream_title:
             return

@@ -15,11 +15,12 @@ from music_assistant_models.errors import (
     ProviderUnavailableError,
     UnsupportedFeaturedException,
 )
-from music_assistant_models.helpers import create_safe_string
+from music_assistant_models.helpers import create_safe_string, create_uri
 from music_assistant_models.media_items import ProviderMapping, Radio, RadioSummary, Track
 
-from music_assistant.constants import DB_TABLE_RADIOS
+from music_assistant.constants import CONF_RADIO_MUTED_TITLES, DB_TABLE_RADIOS
 from music_assistant.controllers.music.listing_cache import Listing
+from music_assistant.controllers.streams.muted_titles import normalize_patterns
 from music_assistant.controllers.tasks.context import (
     report_current_task_failure,
     update_current_task_progress_from_index,
@@ -86,6 +87,16 @@ class RadioController(MediaControllerBase[Radio]):
             self.import_radios,
             required_scope=Scope.LIBRARY_WRITE,
         )
+        self.mass.register_api_command(
+            f"music/{api_base}/muted_titles",
+            self.get_muted_titles,
+            required_scope=Scope.LIBRARY_READ,
+        )
+        self.mass.register_api_command(
+            f"music/{api_base}/set_muted_titles",
+            self.set_muted_titles,
+            required_scope=Scope.LIBRARY_WRITE,
+        )
 
     @property
     def summary_query(self) -> tuple[str, dict[str, Any]]:
@@ -141,6 +152,88 @@ class RadioController(MediaControllerBase[Radio]):
             tracks.extend(batch)
             page += 1
         return tracks
+
+    async def muted_titles_key(self, item_id: str, provider_instance_id_or_domain: str) -> str:
+        """
+        Return the key the muted titles of a station are stored under.
+
+        A station in the library is stored under its library uri, so its titles apply
+        whichever provider streams it; any other station under its provider uri.
+
+        :param item_id: The provider (or library) item id of the station.
+        :param provider_instance_id_or_domain: The provider instance id or domain the
+            item id belongs to ("library" for a library item).
+        """
+        library_item = await self.get_library_item_by_prov_id(
+            item_id, provider_instance_id_or_domain
+        )
+        if library_item is not None:
+            return create_uri(self.media_type, "library", library_item.item_id)
+        return create_uri(self.media_type, provider_instance_id_or_domain, item_id)
+
+    def get_muted_titles_by_key(self, key: str) -> list[str]:
+        """
+        Return the muted stream titles stored under a station key.
+
+        :param key: The key from muted_titles_key.
+        """
+        stored = self.mass.config.get(CONF_RADIO_MUTED_TITLES, {})
+        titles = stored.get(key) if isinstance(stored, dict) else None
+        return list(titles) if isinstance(titles, list) else []
+
+    async def get_muted_titles(
+        self, item_id: str, provider_instance_id_or_domain: str
+    ) -> list[str]:
+        """
+        Return the stream titles that silence a radio station while it sends them.
+
+        :param item_id: The provider (or library) item id of the station.
+        :param provider_instance_id_or_domain: The provider instance id or domain the
+            item id belongs to ("library" for a library item).
+        """
+        key = await self.muted_titles_key(item_id, provider_instance_id_or_domain)
+        return self.get_muted_titles_by_key(key)
+
+    async def set_muted_titles(
+        self, item_id: str, provider_instance_id_or_domain: str, titles: list[str]
+    ) -> list[str]:
+        """
+        Set the stream titles that silence a radio station while it sends them.
+
+        A title matches the whole stream title, ignoring case; it may use the shell
+        wildcards ``*``, ``?`` and ``[...]``; ``""`` (or ``''``) matches the empty title,
+        which otherwise changes nothing. The station is silent from the moment it
+        sends a matching title until it sends one that does not match. A change applies
+        to a stream that plays from the next title the station sends.
+
+        :param item_id: The provider (or library) item id of the station.
+        :param provider_instance_id_or_domain: The provider instance id or domain the
+            item id belongs to ("library" for a library item).
+        :param titles: The muted titles; an empty list removes them all.
+        :returns: The muted titles as stored, stripped and without duplicates.
+        """
+        if not isinstance(titles, list):
+            raise InvalidDataError("titles must be a list of strings")
+        key = await self.muted_titles_key(item_id, provider_instance_id_or_domain)
+        patterns = normalize_patterns(titles)
+        stored = self.mass.config.get(CONF_RADIO_MUTED_TITLES, {})
+        stored = dict(stored) if isinstance(stored, dict) else {}
+        if patterns:
+            stored[key] = patterns
+        else:
+            stored.pop(key, None)
+        self.mass.config.set(CONF_RADIO_MUTED_TITLES, stored)
+        return patterns
+
+    async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
+        """Delete a library radio station, and the stream titles muted for it."""
+        uri = create_uri(self.media_type, "library", str(item_id))
+        await super().remove_item_from_library(item_id, recursive)
+        stored = self.mass.config.get(CONF_RADIO_MUTED_TITLES, {})
+        if isinstance(stored, dict) and uri in stored:
+            self.mass.config.set(
+                CONF_RADIO_MUTED_TITLES, {key: val for key, val in stored.items() if key != uri}
+            )
 
     async def export_radios(self) -> str:
         """Export all library radio stations to M3U8 format."""

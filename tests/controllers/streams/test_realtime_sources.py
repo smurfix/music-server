@@ -44,6 +44,11 @@ from music_assistant.controllers.streams.constants import (
     output_pacing_args,
 )
 from music_assistant.controllers.streams.errors import root_cause
+from music_assistant.controllers.streams.muted_titles import (
+    STREAMDETAILS_MUTED_TITLES_STATION_KEY,
+    STREAMDETAILS_TITLE_MUTED_KEY,
+    is_title_muted,
+)
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
@@ -178,6 +183,7 @@ def _stream_details_provider(streamdetails: StreamDetails) -> StreamsAudio:
     mass.providers = []
     mass.player_queues.queue_data_or_none.return_value = None
     mass.streams.get_config_value.return_value = -17
+    mass.music.radio.muted_titles_key = AsyncMock(return_value="library://radio/1")
     return StreamsAudio(mass)
 
 
@@ -2278,3 +2284,22 @@ async def test_get_stream_details_sets_is_realtime_by_media_type(
     )
 
     assert streamdetails.is_realtime is expected_is_realtime
+
+
+async def test_get_stream_details_names_the_station_of_muted_titles() -> None:
+    """A radio stream knows where its muted titles are stored, and starts unmuted."""
+    provider_streamdetails = StreamDetails(
+        provider="test--1",
+        item_id="item-1",
+        audio_format=AudioFormat(content_type=ContentType.MP3),
+        media_type=MediaType.RADIO,
+        stream_type=StreamType.CUSTOM,
+        data={STREAMDETAILS_TITLE_MUTED_KEY: True},
+    )
+    audio = _stream_details_provider(provider_streamdetails)
+
+    streamdetails = await audio.get_stream_details(queue_item=_queue_item_with_mapping(Radio))
+
+    assert streamdetails.data is not None
+    assert streamdetails.data[STREAMDETAILS_MUTED_TITLES_STATION_KEY] == "library://radio/1"
+    assert not is_title_muted(streamdetails)
