@@ -5,15 +5,20 @@ from __future__ import annotations
 import logging
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams.muted_titles import (
+    MUTE_FADE_SECONDS,
     STREAMDETAILS_MUTED_TITLES_STATION_KEY,
+    TitleMute,
     is_title_muted,
+    mute_transition,
     normalize_patterns,
+    set_title_muted,
     title_matches,
 )
 from music_assistant.controllers.streams.radio import RadioStreams
@@ -159,3 +164,115 @@ def test_icy_block_without_stream_title_is_no_empty_title() -> None:
     radio._parse_icy_metadata(b"StreamUrl='http://example.invalid/';", sd)
 
     assert not is_title_muted(sd)
+
+
+SAMPLE_RATE = 44100
+FADE_FRAMES = int(SAMPLE_RATE * MUTE_FADE_SECONDS)
+# numpy dtype of the formats with whole-byte samples numpy reads directly
+_DTYPES = {
+    ContentType.PCM_S16LE: "<i2",
+    ContentType.PCM_S32LE: "<i4",
+    ContentType.PCM_F32LE: "<f4",
+}
+_LEVELS = {
+    ContentType.PCM_S16LE: 10000,
+    ContentType.PCM_S24LE: 3_000_000,
+    ContentType.PCM_S32LE: 500_000_000,
+    ContentType.PCM_F32LE: 0.5,
+}
+
+
+def _pcm_format(content_type: ContentType) -> AudioFormat:
+    bit_depth = 24 if content_type == ContentType.PCM_S24LE else 32
+    if content_type == ContentType.PCM_S16LE:
+        bit_depth = 16
+    return AudioFormat(
+        content_type=content_type, sample_rate=SAMPLE_RATE, bit_depth=bit_depth, channels=2
+    )
+
+
+def _encode(values: np.ndarray, content_type: ContentType) -> bytes:
+    if content_type == ContentType.PCM_S24LE:
+        ints = values.astype(np.int32) & 0xFFFFFF
+        out = np.stack([ints & 0xFF, (ints >> 8) & 0xFF, (ints >> 16) & 0xFF], axis=1)
+        return out.astype(np.uint8).tobytes()
+    return values.astype(_DTYPES[content_type]).tobytes()
+
+
+def _decode(pcm: bytes, content_type: ContentType) -> np.ndarray:
+    if content_type == ContentType.PCM_S24LE:
+        packed = np.frombuffer(pcm, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+        values = packed[:, 0] | (packed[:, 1] << 8) | (packed[:, 2] << 16)
+        return np.where(values & 0x800000, values - 0x1000000, values).astype(np.float64)
+    return np.frombuffer(pcm, dtype=_DTYPES[content_type]).astype(np.float64)
+
+
+def _second_of(content_type: ContentType) -> tuple[bytes, float]:
+    """Return a second of stereo PCM that alternates around zero, and its level."""
+    level = _LEVELS[content_type]
+    signs = np.where(np.arange(SAMPLE_RATE * 2) // 2 % 2, -1.0, 1.0)
+    return _encode(signs * level, content_type), level
+
+
+@pytest.mark.parametrize("content_type", list(_LEVELS))
+def test_fade_out_ends_in_silence(content_type: ContentType) -> None:
+    """Fading out, the chunk falls smoothly from full level to silence and stays silent."""
+    chunk, level = _second_of(content_type)
+
+    faded = mute_transition(chunk, _pcm_format(content_type), fade_in=False)
+
+    assert len(faded) == len(chunk)
+    peaks = np.abs(_decode(faded, content_type)).reshape(-1, 2)[:, 0]
+    assert peaks[0] == pytest.approx(level)
+    assert peaks[FADE_FRAMES // 2] == pytest.approx(level / 2, rel=0.01)
+    assert np.all(np.diff(peaks[:FADE_FRAMES]) <= level * 1e-6)
+    assert not peaks[FADE_FRAMES:].any()
+
+
+@pytest.mark.parametrize("content_type", list(_LEVELS))
+def test_fade_in_starts_from_silence(content_type: ContentType) -> None:
+    """Fading in, the chunk rises from silence and then plays as it was."""
+    chunk, level = _second_of(content_type)
+    frame_bytes = len(chunk) // SAMPLE_RATE
+
+    faded = mute_transition(chunk, _pcm_format(content_type), fade_in=True)
+
+    assert len(faded) == len(chunk)
+    peaks = np.abs(_decode(faded, content_type)).reshape(-1, 2)[:, 0]
+    assert peaks[0] == 0
+    assert peaks[FADE_FRAMES // 2] == pytest.approx(level / 2, rel=0.01)
+    assert faded[FADE_FRAMES * frame_bytes :] == chunk[FADE_FRAMES * frame_bytes :]
+
+
+def test_fade_of_a_short_chunk_takes_the_whole_chunk() -> None:
+    """A chunk shorter than the fade is faded over its whole length."""
+    chunk, _level = _second_of(ContentType.PCM_S16LE)
+    short = chunk[: 100 * 4]
+
+    faded = mute_transition(short, _pcm_format(ContentType.PCM_S16LE), fade_in=False)
+
+    assert len(faded) == len(short)
+    assert _decode(faded, ContentType.PCM_S16LE)[0] == 10000
+
+
+@pytest.mark.asyncio
+async def test_title_mute_fades_only_where_the_state_changes() -> None:
+    """Chunks play, fade out, stay silent, fade in and play, following the muted title."""
+    chunk, _level = _second_of(ContentType.PCM_S16LE)
+    pcm_format = _pcm_format(ContentType.PCM_S16LE)
+    _radio_streams, sd = _radio([])
+    mute = TitleMute(sd, pcm_format)
+
+    played = await mute.apply(chunk)
+    set_title_muted(sd, True)
+    fading_out = await mute.apply(chunk)
+    silent = await mute.apply(chunk)
+    set_title_muted(sd, False)
+    fading_in = await mute.apply(chunk)
+    playing_again = await mute.apply(chunk)
+
+    assert played == chunk
+    assert fading_out == mute_transition(chunk, pcm_format, fade_in=False)
+    assert silent == bytes(len(chunk))
+    assert fading_in == mute_transition(chunk, pcm_format, fade_in=True)
+    assert playing_again == chunk

@@ -43,7 +43,7 @@ from music_assistant.controllers.streams.inband_titles import (
     apply_heard_inband_title,
     record_inband_title,
 )
-from music_assistant.controllers.streams.muted_titles import set_title_muted
+from music_assistant.controllers.streams.muted_titles import mute_transition, set_title_muted
 from music_assistant.controllers.streams.source_length import (
     apply_measured_duration,
     delivered_media_covers_item,
@@ -2511,7 +2511,7 @@ async def test_full_radio_station_error_from_ffmpeg_feeder_remains_typed(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("patch_ffmpeg")
 async def test_get_media_stream_silences_a_muted_station_title() -> None:
-    """While the station sends a muted title the PCM is silence, of the same length."""
+    """Where the station starts a muted title the PCM fades out to silence."""
     audio = _make_audio_controller()
     streamdetails = _make_streamdetails(
         audio_format=AudioFormat(content_type=ContentType.MP3, codec_type=ContentType.MP3)
@@ -2520,7 +2520,9 @@ async def test_get_media_stream_silences_a_muted_station_title() -> None:
 
     chunks = [chunk async for chunk in audio.get_media_stream(streamdetails, _make_pcm_format())]
 
-    assert chunks == [bytes(512)]
+    pcm_format = _make_pcm_format()
+    assert chunks == [mute_transition(b"\x00\x01" * 256, pcm_format, fade_in=False)]
+    assert chunks[0] != b"\x00\x01" * 256
 
 
 @pytest.mark.asyncio

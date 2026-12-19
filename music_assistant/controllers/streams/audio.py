@@ -139,7 +139,7 @@ from music_assistant.controllers.streams.item_gain import (
 )
 from music_assistant.controllers.streams.muted_titles import (
     STREAMDETAILS_MUTED_TITLES_STATION_KEY,
-    is_title_muted,
+    TitleMute,
     set_title_muted,
 )
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
@@ -4820,6 +4820,7 @@ class StreamsAudio:
             stream_start = mass.loop.time()
             chunk_size = calculate_content_length(pcm_format, chunk_seconds)
             chunk_iter = ffmpeg_proc.iter_chunked(chunk_size)
+            title_mute = TitleMute(streamdetails, pcm_format)
             while True:
                 # Time the read, not the yield: catches a stalled source, ignores backpressure.
                 read_timeout = (
@@ -4867,11 +4868,8 @@ class StreamsAudio:
                         mass.loop.time() - stream_start,
                         ffmpeg_proc.input_format.codec_type,
                     )
-                if is_title_muted(streamdetails):
-                    # the station sends a title the user muted for it: silence, in a
-                    # signed PCM format, is all zero bytes
-                    chunk = bytes(len(chunk))
-                yield chunk
+                # silence, faded in and out, while the station sends a title the user muted
+                yield await title_mute.apply(chunk)
                 bytes_sent += len(chunk)
 
             # end of audio/track reached
