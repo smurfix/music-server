@@ -95,7 +95,8 @@ def station_key(streamdetails: StreamDetails) -> str | None:
 
     :param streamdetails: The stream details of a radio stream.
     """
-    if not streamdetails.data:
+    # a provider may keep its own object in data, such as a FileSystemItem of Local files
+    if not isinstance(streamdetails.data, dict):
         return None
     key = streamdetails.data.get(STREAMDETAILS_MUTED_TITLES_STATION_KEY)
     return key if isinstance(key, str) else None
@@ -122,7 +123,8 @@ def is_title_muted(streamdetails: StreamDetails) -> bool:
 
     :param streamdetails: The stream details of the stream.
     """
-    return bool(streamdetails.data and streamdetails.data.get(STREAMDETAILS_TITLE_MUTED_KEY))
+    data = streamdetails.data
+    return isinstance(data, dict) and bool(data.get(STREAMDETAILS_TITLE_MUTED_KEY))
 
 
 def normalize_patterns(patterns: Iterable[str]) -> list[str]:

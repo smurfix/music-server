@@ -19,9 +19,11 @@ from music_assistant.controllers.streams.muted_titles import (
     mute_transition,
     normalize_patterns,
     set_title_muted,
+    station_key,
     title_matches,
 )
 from music_assistant.controllers.streams.radio import RadioStreams
+from music_assistant.providers.filesystem_local.helpers import FileSystemItem
 
 STATION = "library://radio/1"
 
@@ -115,6 +117,28 @@ def test_stream_without_station_key_is_never_muted() -> None:
     _icy(radio, sd, "Unknown")
 
     assert not is_title_muted(sd)
+
+
+def test_stream_with_provider_object_in_data_is_never_muted() -> None:
+    """A local file keeps its FileSystemItem in data, which holds no muted title."""
+    sd = StreamDetails(
+        item_id="track.flac",
+        provider="filesystem_local",
+        audio_format=AudioFormat(content_type=ContentType.FLAC, channels=2),
+        media_type=MediaType.TRACK,
+        stream_type=StreamType.LOCAL_FILE,
+        path="/music/track.flac",
+        duration=180,
+        data=FileSystemItem(
+            filename="track.flac",
+            relative_path="track.flac",
+            absolute_path="/music/track.flac",
+            is_dir=False,
+        ),
+    )
+
+    assert not is_title_muted(sd)
+    assert station_key(sd) is None
 
 
 def test_inband_ogg_title_mutes() -> None:
