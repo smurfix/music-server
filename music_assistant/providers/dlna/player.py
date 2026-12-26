@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
+from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any, Concatenate
 from urllib.parse import urljoin, urlparse
 from xml.etree.ElementTree import ParseError
@@ -23,12 +24,15 @@ from music_assistant_models.player import PlayerSource
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL, PlaybackQuality
 from music_assistant.helpers.upnp import create_didl_metadata, get_sonos_zone
+from music_assistant.helpers.util import get_ip_addresses
 from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 from .constants import (
     COMMAND_REFRESH_DELAYS,
     CONF_FULL_TRACK_INFO_IN_TITLE,
+    DLNA_RECEIVER_MANUFACTURER,
+    DLNA_RECEIVER_MODEL,
     FILE_START_CHECK_INTERVAL,
     FILE_START_CHECK_TIMEOUT,
     MEDIA_START_TIMEOUT,
@@ -229,12 +233,14 @@ class DLNAPlayer(PlayerProtocol):
             # Connecting subscribed to its events with auto-renewal, and a player that is
             # never registered is never unloaded; the host creates a new zone renderer on
             # every regrouping, so each one would leave a subscription behind.
-            await self._device_disconnect()
-            # An install from before zone renderers were ignored may still hold a config
-            # for it, linked to a player that keeps being restored. Removing the protocol
-            # drops its player as well when nothing else is left of it.
-            if self.mass.config.get_protocol_record(self.protocol_id):
-                await self.mass.players.remove_protocol(self.protocol_id)
+            await self._disconnect_and_forget()
+            return False
+
+        if self.device and await self._is_own_dlna_receiver():
+            self.logger.debug(
+                "Ignoring %s - a DLNA Receiver renderer of this server", self.device.name
+            )
+            await self._disconnect_and_forget()
             return False
 
         self.set_static_attributes()
@@ -736,6 +742,28 @@ class DLNAPlayer(PlayerProtocol):
         if self.device.has_seek_rel_time:
             supported_features.add(PlayerFeature.SEEK)
         self._attr_supported_features = supported_features
+
+    async def _disconnect_and_forget(self) -> None:
+        """Disconnect from a renderer to ignore, and drop what is stored about it."""
+        await self._device_disconnect()
+        # An install from before this kind of renderer was ignored may still hold a config
+        # for it, linked to a player that keeps being restored. Removing the protocol
+        # drops its player as well when nothing else is left of it.
+        if self.mass.config.get_protocol_record(self.protocol_id):
+            await self.mass.players.remove_protocol(self.protocol_id)
+
+    async def _is_own_dlna_receiver(self) -> bool:
+        """Check if this renderer is one the DLNA Receiver plugin publishes for our players."""
+        if not self.device or (self.device.manufacturer, self.device.model_name) != (
+            DLNA_RECEIVER_MANUFACTURER,
+            DLNA_RECEIVER_MODEL,
+        ):
+            return False
+        # the receivers of another Music Assistant server are regular players to this one
+        with suppress(ValueError):
+            address = ip_address(urlparse(self.description_url).hostname or "")
+            return address.is_loopback or str(address) in await get_ip_addresses(include_ipv6=True)
+        return False
 
     def _is_raumfeld_zone_renderer(self) -> bool:
         """Check if this is a virtual zone renderer published by a Teufel Raumfeld host."""

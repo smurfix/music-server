@@ -35,6 +35,10 @@ OHNET_STATE_VARIABLES = {
 
 CONF_FULL_TRACK_INFO_IN_TITLE = "full_track_info_in_title"
 
+# what the renderers of the DLNA Receiver community plugin report in their device description
+DLNA_RECEIVER_MANUFACTURER = "Music Assistant"
+DLNA_RECEIVER_MODEL = "DLNA Receiver"
+
 PLAYER_CONFIG_ENTRIES = [
     create_sample_rates_config_entry(max_sample_rate=192000, max_bit_depth=24),
     # Replace Pause with Stop for legacy audiophile gear that does not support pause on unseekable streams (e.g., radio or chunked HTTP).
